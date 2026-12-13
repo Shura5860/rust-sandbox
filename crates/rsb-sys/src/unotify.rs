@@ -7,7 +7,7 @@
 //! 3. Parent loops on `notif_recv` / `notif_id_valid` / `notif_send` to inspect,
 //!    allow (`CONTINUE`), deny (`-errno`), or spoof return values for intercepted syscalls.
 
-use crate::{RawErrno, syscall3, syscall4};
+use crate::{RawErrno, syscall3, syscall4, syscall5};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 #[cfg(target_arch = "x86_64")]
@@ -30,11 +30,18 @@ const SYS_SOCKETPAIR: usize = 53;
 #[cfg(target_arch = "aarch64")]
 const SYS_SOCKETPAIR: usize = 199;
 
+#[cfg(target_arch = "x86_64")]
+const SYS_SETSOCKOPT: usize = 54;
+#[cfg(target_arch = "aarch64")]
+const SYS_SETSOCKOPT: usize = 208;
+
 const AF_UNIX: usize = 1;
 const SOCK_STREAM: usize = 1;
 const SOCK_CLOEXEC: usize = 0o2000000;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
+const SO_PASSCRED: i32 = 16;
 
 // Linux <linux/seccomp.h> ioctl request codes (64-bit)
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xC050_2100;
@@ -118,6 +125,95 @@ struct CmsgFdBuf {
     _pad: i32,
 }
 
+/// Kernel `struct ucred` attached to `AF_UNIX` messages when `SO_PASSCRED` is enabled.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ucred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[repr(C, align(8))]
+struct CmsgCredBuf {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+    cred: Ucred,
+    _pad: i32,
+}
+
+/// Enable `SO_PASSCRED` on an `AF_UNIX` socket so the kernel attaches translated
+/// `SCM_CREDENTIALS` (`Ucred`) metadata to received messages.
+pub fn enable_passcred(sock_fd: RawFd) -> Result<(), RawErrno> {
+    let val: i32 = 1;
+    let ret = unsafe {
+        syscall5(
+            SYS_SETSOCKOPT,
+            sock_fd as usize,
+            SOL_SOCKET as usize,
+            SO_PASSCRED as usize,
+            &val as *const i32 as usize,
+            core::mem::size_of::<i32>(),
+        )
+    };
+    RawErrno::from_raw_ret(ret).map(|_| ())
+}
+
+/// Receive bytes from an `AF_UNIX` socket along with kernel-verified `SCM_CREDENTIALS`
+/// when `SO_PASSCRED` is active on `sock_fd`.
+pub fn recv_with_cred(sock_fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<Ucred>), RawErrno> {
+    let mut iov = IoVec {
+        iov_base: buf.as_mut_ptr(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg = CmsgCredBuf {
+        cmsg_len: 0,
+        cmsg_level: 0,
+        cmsg_type: 0,
+        cred: Ucred::default(),
+        _pad: 0,
+    };
+    let mut msg = MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: (&mut cmsg as *mut CmsgCredBuf).cast::<u8>(),
+        msg_controllen: core::mem::size_of::<CmsgCredBuf>(),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    const MSG_CTRUNC: i32 = 0x08;
+    let n = loop {
+        let ret = unsafe {
+            syscall3(
+                SYS_RECVMSG,
+                sock_fd as usize,
+                &mut msg as *mut MsgHdr as usize,
+                0,
+            )
+        };
+        match RawErrno::from_raw_ret(ret) {
+            Ok(v) => break v,
+            Err(RawErrno(4)) => continue, // EINTR
+            Err(e) => return Err(e),
+        }
+    };
+    let cred = if n > 0
+        && (msg.msg_flags & MSG_CTRUNC) == 0
+        && msg.msg_controllen >= 28
+        && cmsg.cmsg_level == SOL_SOCKET
+        && cmsg.cmsg_type == SCM_CREDENTIALS
+    {
+        Some(cmsg.cred)
+    } else {
+        None
+    };
+    Ok((n, cred))
+}
+
 /// Send a single file descriptor (`fd_to_send`) over Unix socket `sock_fd` via `SCM_RIGHTS`.
 /// Async-signal-safe (zero heap allocation).
 pub fn send_fd(sock_fd: RawFd, fd_to_send: RawFd) -> Result<(), RawErrno> {
@@ -127,7 +223,9 @@ pub fn send_fd(sock_fd: RawFd, fd_to_send: RawFd) -> Result<(), RawErrno> {
         iov_len: 1,
     };
     let mut cmsg = CmsgFdBuf {
-        cmsg_len: core::mem::size_of::<usize>() + 2 * core::mem::size_of::<i32>() + core::mem::size_of::<RawFd>(),
+        cmsg_len: core::mem::size_of::<usize>()
+            + 2 * core::mem::size_of::<i32>()
+            + core::mem::size_of::<RawFd>(),
         cmsg_level: SOL_SOCKET,
         cmsg_type: SCM_RIGHTS,
         fd: fd_to_send,
@@ -146,7 +244,14 @@ pub fn send_fd(sock_fd: RawFd, fd_to_send: RawFd) -> Result<(), RawErrno> {
         msg_flags: 0,
         _pad1: 0,
     };
-    let ret = unsafe { syscall3(SYS_SENDMSG, sock_fd as usize, &msg as *const MsgHdr as usize, 0) };
+    let ret = unsafe {
+        syscall3(
+            SYS_SENDMSG,
+            sock_fd as usize,
+            &msg as *const MsgHdr as usize,
+            0,
+        )
+    };
     RawErrno::from_raw_ret(ret).map(|_| ())
 }
 
@@ -241,15 +346,21 @@ pub fn notif_id_valid(listener_fd: &OwnedFd, id: u64) -> Result<(), RawErrno> {
 
 /// Send a supervisor decision back to the kernel for an intercepted syscall.
 pub fn notif_send(listener_fd: &OwnedFd, resp: &SeccompNotifResp) -> Result<(), RawErrno> {
-    let ret = unsafe {
-        syscall3(
-            SYS_IOCTL,
-            listener_fd.as_raw_fd() as usize,
-            SECCOMP_IOCTL_NOTIF_SEND,
-            resp as *const SeccompNotifResp as usize,
-        )
-    };
-    RawErrno::from_raw_ret(ret).map(|_| ())
+    loop {
+        let ret = unsafe {
+            syscall3(
+                SYS_IOCTL,
+                listener_fd.as_raw_fd() as usize,
+                SECCOMP_IOCTL_NOTIF_SEND,
+                resp as *const SeccompNotifResp as usize,
+            )
+        };
+        match RawErrno::from_raw_ret(ret) {
+            Ok(_) => return Ok(()),
+            Err(RawErrno(4)) => continue, // EINTR: retry so tracee cannot deadlock
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -261,5 +372,20 @@ mod tests {
         assert_eq!(core::mem::size_of::<SeccompData>(), 64);
         assert_eq!(core::mem::size_of::<SeccompNotif>(), 80);
         assert_eq!(core::mem::size_of::<SeccompNotifResp>(), 24);
+        assert_eq!(core::mem::size_of::<Ucred>(), 12);
+        assert_eq!(core::mem::size_of::<CmsgCredBuf>(), 32);
+    }
+
+    #[test]
+    fn unix_socketpair_passcred_reports_sender_pid() {
+        let (rx, tx) = unix_socketpair().expect("unix_socketpair");
+        enable_passcred(rx.as_raw_fd()).expect("enable SO_PASSCRED");
+        crate::rustix::io::write(&tx, b"ping").expect("write to unix socket");
+        let mut buf = [0u8; 16];
+        let (n, cred) = recv_with_cred(rx.as_raw_fd(), &mut buf).expect("recv_with_cred");
+        assert_eq!(n, 4);
+        assert_eq!(&buf[..n], b"ping");
+        let cred = cred.expect("SCM_CREDENTIALS should be attached");
+        assert_eq!(cred.pid, std::process::id() as i32);
     }
 }

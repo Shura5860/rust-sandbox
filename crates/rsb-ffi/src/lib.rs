@@ -2,11 +2,22 @@
 //!
 //! All returned heap strings must be freed with [`rsb_string_free`].
 
-use rsb_core::{Sandbox, ZygoteConfig, ZygotePool, landlock_abi_version};
+use rsb_core::{Sandbox, SandboxError, ZygoteConfig, ZygotePool, landlock_abi_version};
+use rsb_net::{BridgeStats, EgressPolicy, EgressProxy, SlirpBridge, SlirpHandle};
 use std::ffi::{CStr, CString, c_char};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Stable C ABI contract version for `librsb_ffi.so`.
+pub const RSB_FFI_ABI_VERSION: u32 = 1;
+
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+/// Return the stable C ABI version (`RSB_FFI_ABI_VERSION`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rsb_abi_version() -> u32 {
+    RSB_FFI_ABI_VERSION
+}
 
 /// Return the static NUL-terminated version string of `rust-sandbox`. Do NOT free.
 #[unsafe(no_mangle)]
@@ -28,6 +39,8 @@ pub extern "C" fn rsb_landlock_abi() -> i32 {
 /// - `timeout_ms`: execution timeout in milliseconds (`0` = no timeout).
 /// - `allow_network`: `0` = blocked (default), non-zero = allowed.
 /// - `use_namespaces`: `0` = Landlock+Seccomp only, non-zero = full rootless namespaces.
+/// - Returned JSON reports effective `namespaces_active`, `landlock_abi`,
+///   `seccomp_active`, `seccomp_bpf_insns`, and `cgroup_active` values.
 ///
 /// Caller MUST free the returned pointer using [`rsb_string_free`].
 ///
@@ -85,7 +98,10 @@ pub unsafe extern "C" fn rsb_string_free(ptr: *mut c_char) {
 /// Start a pre-warmed, sandboxed Python 3 Zygote fork server and return an opaque handle.
 /// Returns NULL on failure. Free with [`rsb_zygote_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn rsb_zygote_start_python(allow_network: i32, use_namespaces: i32) -> *mut ZygotePool {
+pub extern "C" fn rsb_zygote_start_python(
+    allow_network: i32,
+    use_namespaces: i32,
+) -> *mut ZygotePool {
     let res = std::panic::catch_unwind(|| {
         let cfg = ZygoteConfig {
             namespaces: use_namespaces != 0,
@@ -128,17 +144,30 @@ pub unsafe extern "C" fn rsb_zygote_exec_json(
                         Duration::from_secs(5)
                     };
                     match pool_ref.exec(src, dur) {
-                        Ok(res) => format!(
-                            "{{\"ok\":{},\"exit_code\":{},\"timed_out\":{},\"roundtrip_ms\":{:.3},\"fork_exec_us\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
-                            res.success(),
-                            res.exit_code,
-                            res.timed_out,
-                            res.roundtrip_time.as_secs_f64() * 1000.0,
-                            res.fork_exec_us,
-                            json_escape(&res.stdout),
-                            json_escape(&res.stderr),
+                        Ok(res) => {
+                            let landlock_abi = res
+                                .landlock_abi
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "null".into());
+                            format!(
+                                "{{\"ok\":{},\"namespaces_active\":{},\"landlock_abi\":{},\"seccomp_active\":{},\"worker_cgroup_contained\":{},\"exit_code\":{},\"timed_out\":{},\"roundtrip_ms\":{:.3},\"fork_exec_us\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                                res.success(),
+                                res.namespaces_active,
+                                landlock_abi,
+                                res.seccomp_active,
+                                res.worker_cgroup_contained,
+                                res.exit_code,
+                                res.timed_out,
+                                res.roundtrip_time.as_secs_f64() * 1000.0,
+                                res.fork_exec_us,
+                                json_escape(&res.stdout),
+                                json_escape(&res.stderr),
+                            )
+                        }
+                        Err(e) => format!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            json_escape(&e.to_string())
                         ),
-                        Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string())),
                     }
                 }
                 Err(_) => "{\"ok\":false,\"error\":\"code is not valid UTF-8\"}".to_string(),
@@ -175,11 +204,29 @@ pub unsafe extern "C" fn rsb_exec_profile_toml_json(
     let json = match res {
         Ok(Ok(s)) => s,
         Ok(Err(msg)) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
-        Err(_) => "{\"ok\":false,\"error\":\"internal panic in rsb_exec_profile_toml_json\"}".to_string(),
+        Err(_) => {
+            "{\"ok\":false,\"error\":\"internal panic in rsb_exec_profile_toml_json\"}".to_string()
+        }
     };
     CString::new(json)
         .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"nul in output\"}").unwrap())
         .into_raw()
+}
+
+struct TapStatsGuard {
+    handle: Option<SlirpHandle>,
+    out: Arc<Mutex<Option<BridgeStats>>>,
+}
+
+impl Drop for TapStatsGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let stats = handle.stop();
+            if let Ok(mut guard) = self.out.lock() {
+                *guard = Some(stats);
+            }
+        }
+    }
 }
 
 fn run_profile_ffi_impl(
@@ -196,7 +243,9 @@ fn run_profile_ffi_impl(
         return Err("argv is null while argc > 0".into());
     }
     if argc > MAX_ARGC {
-        return Err(format!("argc ({argc}) exceeds maximum allowed ({MAX_ARGC})"));
+        return Err(format!(
+            "argc ({argc}) exceeds maximum allowed ({MAX_ARGC})"
+        ));
     }
     let toml_str = unsafe { CStr::from_ptr(profile_toml) }
         .to_str()
@@ -205,16 +254,7 @@ fn run_profile_ffi_impl(
         .to_str()
         .map_err(|_| "program is not valid UTF-8")?;
 
-    let profile = rsb_core::SandboxProfile::from_toml(toml_str).map_err(|e| e.to_string())?;
-    if !profile.allow_domains.is_empty()
-        || !profile.allow_cidrs.is_empty()
-        || profile.transparent_tap
-    {
-        return Err(
-            "rsb_exec_profile_toml_json does not enforce [network] allow_domains/allow_cidrs/transparent_tap rules; use the `rsb` CLI or `rsb-net` directly"
-                .into(),
-        );
-    }
+    let mut profile = rsb_core::SandboxProfile::from_toml(toml_str).map_err(|e| e.to_string())?;
     let mut args = Vec::new();
     if !argv.is_null() && argc > 0 {
         args.reserve_exact(argc);
@@ -230,15 +270,112 @@ fn run_profile_ffi_impl(
         }
     }
 
-    let cap = Sandbox::builder(prog_str)
-        .args(&args)
-        .with_profile(&profile)
-        .run_captured(1024 * 1024)
-        .map_err(|e| e.to_string())?;
+    let has_egress_rules = !profile.allow_domains.is_empty()
+        || !profile.allow_cidrs.is_empty()
+        || !profile.inject_headers.is_empty()
+        || !profile.port_forwards.is_empty();
+    let use_tap = profile.transparent_tap || !profile.port_forwards.is_empty();
+    let egress_policy = if has_egress_rules || use_tap {
+        let mut epol = EgressPolicy::default();
+        for d in &profile.allow_domains {
+            epol = epol.allow_domain(d)?;
+        }
+        for c in &profile.allow_cidrs {
+            epol = epol.allow_cidr(c)?;
+        }
+        for spec in &profile.port_forwards {
+            let (hp, gp) =
+                rsb_core::profile::parse_port_forward_spec(spec).map_err(|e| e.to_string())?;
+            epol = epol.forward_port(hp, gp)?;
+        }
+        for spec in &profile.inject_headers {
+            let (domain, header, env_var) =
+                rsb_core::profile::parse_inject_header_spec(spec).map_err(|e| e.to_string())?;
+            let val = std::env::var(&env_var).map_err(|_| {
+                format!(
+                    "host environment variable '{env_var}' for inject_headers '{domain}' is not set"
+                )
+            })?;
+            if val.is_empty() {
+                return Err(format!(
+                    "host environment variable '{env_var}' for inject_headers '{domain}' is empty"
+                ));
+            }
+            epol = epol.inject_header(&domain, &header, val)?;
+        }
+        if let Some(bps) = profile.max_egress_bps {
+            epol = epol.max_egress_bps(bps);
+        }
+        if let Some(bps) = profile.max_ingress_bps {
+            epol = epol.max_ingress_bps(bps);
+        }
+        Some(epol)
+    } else {
+        None
+    };
+
+    let net_stats_slot = Arc::new(Mutex::new(None));
+    let effective_tap = use_tap || (egress_policy.is_some() && profile.namespaces);
+    let cap = if effective_tap {
+        if !profile.namespaces {
+            return Err("transparent_tap requires namespaces = true".into());
+        }
+        let tap_policy = egress_policy.unwrap_or_default();
+        let slot_cb = Arc::clone(&net_stats_slot);
+        Sandbox::builder(prog_str)
+            .args(&args)
+            .with_profile(&profile)
+            .transparent_tap()
+            .prepare()
+            .map_err(|e| e.to_string())?
+            .run_captured_with_tap(1024 * 1024, move |tap_fd| {
+                let handle = SlirpBridge::new(tap_policy)
+                    .spawn_on_tap(tap_fd)
+                    .map_err(SandboxError::Io)?;
+                Ok(TapStatsGuard {
+                    handle: Some(handle),
+                    out: slot_cb,
+                })
+            })
+            .map_err(|e| e.to_string())?
+    } else if let Some(epol) = egress_policy {
+        let proxy = EgressProxy::start(epol)
+            .map_err(|e| format!("failed to start egress filter proxy: {e}"))?;
+        let url = proxy.proxy_url();
+        profile.allow_network = true;
+        let res = Sandbox::builder(prog_str)
+            .args(&args)
+            .with_profile(&profile)
+            .env("HTTP_PROXY", &url)
+            .env("HTTPS_PROXY", &url)
+            .env("ALL_PROXY", &url)
+            .env("http_proxy", &url)
+            .env("https_proxy", &url)
+            .run_captured(1024 * 1024)
+            .map_err(|e| e.to_string());
+        proxy.stop();
+        res?
+    } else {
+        Sandbox::builder(prog_str)
+            .args(&args)
+            .with_profile(&profile)
+            .run_captured(1024 * 1024)
+            .map_err(|e| e.to_string())?
+    };
 
     let r = &cap.report;
-    let exit_code = r.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "null".into());
-    let signal = r.signal.map(|s| s.to_string()).unwrap_or_else(|| "null".into());
+    let exit_code = r
+        .exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "null".into());
+    let signal = r
+        .signal
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "null".into());
+    let landlock_abi = r
+        .landlock_abi
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".into());
     let mut cow_diffs_json = String::from("[");
     for (idx, d) in cap.cow_diffs.iter().enumerate() {
         if idx > 0 {
@@ -257,9 +394,20 @@ fn run_profile_ffi_impl(
         ));
     }
     cow_diffs_json.push(']');
+    let net_stats_json = net_stats_slot
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|s| s.to_json())
+        .unwrap_or_else(|| "null".into());
     Ok(format!(
-        "{{\"ok\":{},\"exit_code\":{},\"signal\":{},\"timed_out\":{},\"setup_ms\":{:.3},\"total_ms\":{:.3},\"stdout\":\"{}\",\"stderr\":\"{}\",\"stdout_truncated\":{},\"stderr_truncated\":{},\"cow_diffs\":{}}}",
+        "{{\"ok\":{},\"namespaces_active\":{},\"landlock_abi\":{},\"seccomp_active\":{},\"seccomp_bpf_insns\":{},\"cgroup_active\":{},\"exit_code\":{},\"signal\":{},\"timed_out\":{},\"setup_ms\":{:.3},\"total_ms\":{:.3},\"stdout\":\"{}\",\"stderr\":\"{}\",\"stdout_truncated\":{},\"stderr_truncated\":{},\"cow_diffs\":{},\"net_stats\":{}}}",
         r.success(),
+        r.namespaces_active,
+        landlock_abi,
+        r.seccomp_bpf_insns > 0,
+        r.seccomp_bpf_insns,
+        r.cgroup_active,
         exit_code,
         signal,
         r.timed_out,
@@ -270,6 +418,7 @@ fn run_profile_ffi_impl(
         cap.stdout_truncated,
         cap.stderr_truncated,
         cow_diffs_json,
+        net_stats_json,
     ))
 }
 
@@ -282,7 +431,7 @@ pub unsafe extern "C" fn rsb_zygote_free(pool: *mut ZygotePool) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !pool.is_null() {
             let boxed = unsafe { Box::from_raw(pool) };
-            boxed.shutdown();
+            let _ = boxed.shutdown();
         }
     }));
 }
@@ -304,7 +453,9 @@ fn run_ffi_impl(
         return Err("argv is null while argc > 0".into());
     }
     if argc > MAX_ARGC {
-        return Err(format!("argc ({argc}) exceeds maximum allowed ({MAX_ARGC})"));
+        return Err(format!(
+            "argc ({argc}) exceeds maximum allowed ({MAX_ARGC})"
+        ));
     }
     let prog_str = unsafe { CStr::from_ptr(program) }
         .to_str()
@@ -358,10 +509,19 @@ fn run_ffi_impl(
         .signal
         .map(|s| s.to_string())
         .unwrap_or_else(|| "null".into());
+    let landlock_abi = r
+        .landlock_abi
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".into());
 
     Ok(format!(
-        "{{\"ok\":{},\"exit_code\":{},\"signal\":{},\"timed_out\":{},\"setup_ms\":{:.3},\"total_ms\":{:.3},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+        "{{\"ok\":{},\"namespaces_active\":{},\"landlock_abi\":{},\"seccomp_active\":{},\"seccomp_bpf_insns\":{},\"cgroup_active\":{},\"exit_code\":{},\"signal\":{},\"timed_out\":{},\"setup_ms\":{:.3},\"total_ms\":{:.3},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
         r.success(),
+        r.namespaces_active,
+        landlock_abi,
+        r.seccomp_bpf_insns > 0,
+        r.seccomp_bpf_insns,
+        r.cgroup_active,
         exit_code,
         signal,
         r.timed_out,
@@ -386,4 +546,34 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_exec_profile_toml_enforces_network_proxy_rules() {
+        assert_eq!(rsb_abi_version(), RSB_FFI_ABI_VERSION);
+        let toml = CString::new(
+            "[isolation]\nnamespaces = false\nlandlock = false\nseccomp = false\nauto_system_runtime = false\n[network]\nallow_domains = [\"example.com\"]\nmax_egress_bps = 65536\nmax_ingress_bps = 131072\n",
+        )
+        .unwrap();
+        let prog = CString::new("/bin/sh").unwrap();
+        let a0 = CString::new("-c").unwrap();
+        let a1 = CString::new("printf '%s' \"$HTTP_PROXY\"").unwrap();
+        let argv = [a0.as_ptr(), a1.as_ptr()];
+        let ptr =
+            unsafe { rsb_exec_profile_toml_json(toml.as_ptr(), prog.as_ptr(), argv.as_ptr(), 2) };
+        assert!(!ptr.is_null());
+        let json = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { rsb_string_free(ptr) };
+        assert!(json.contains("\"ok\":true"), "unexpected FFI json: {json}");
+        assert!(
+            json.contains("http://127.0.0.1:"),
+            "expected HTTP_PROXY set by EgressProxy in FFI json: {json}"
+        );
+    }
 }

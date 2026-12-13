@@ -8,6 +8,7 @@
 
 pub mod clone3;
 pub mod landlock;
+pub mod pidfd;
 pub mod ptrace;
 pub mod seccomp;
 pub mod tap;

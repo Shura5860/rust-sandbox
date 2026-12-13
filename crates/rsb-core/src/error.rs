@@ -25,6 +25,14 @@ pub enum ChildStage {
     PivotRoot = 15,
     Pid1Fork = 16,
     TapSetup = 17,
+    MountProc = 18,
+    MountResolv = 19,
+    SetupDev = 20,
+    ResourceLimit = 21,
+    MountBind = 22,
+    MountMask = 23,
+    MountTmp = 24,
+    UnshareTime = 25,
     Unknown = 255,
 }
 
@@ -48,6 +56,14 @@ impl ChildStage {
             15 => Self::PivotRoot,
             16 => Self::Pid1Fork,
             17 => Self::TapSetup,
+            18 => Self::MountProc,
+            19 => Self::MountResolv,
+            20 => Self::SetupDev,
+            21 => Self::ResourceLimit,
+            22 => Self::MountBind,
+            23 => Self::MountMask,
+            24 => Self::MountTmp,
+            25 => Self::UnshareTime,
             _ => Self::Unknown,
         }
     }
@@ -73,6 +89,14 @@ impl fmt::Display for ChildStage {
             Self::PivotRoot => "pivot_root / proc masking",
             Self::Pid1Fork => "PID 1 mini-init fork(PID 2)",
             Self::TapSetup => "rootless TAP (/dev/net/tun) + SCM_RIGHTS setup",
+            Self::MountProc => "mount fresh procfs",
+            Self::MountResolv => "bind-mount sandbox resolv.conf",
+            Self::SetupDev => "setup minimal rootfs /dev",
+            Self::ResourceLimit => "setrlimit/PR_SET_DUMPABLE hardening",
+            Self::MountBind => "mount(--bind custom path)",
+            Self::MountMask => "mount(mask sensitive path)",
+            Self::MountTmp => "mount(isolated /tmp tmpfs)",
+            Self::UnshareTime => "unshare(CLONE_NEWTIME)",
             Self::Unknown => "unknown child stage",
         };
         f.write_str(name)

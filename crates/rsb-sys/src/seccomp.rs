@@ -3,7 +3,8 @@
 //! All functions in this module are strictly async-signal-safe (zero heap allocation,
 //! zero locks) for safe execution inside a post-`clone3` child before `execve`.
 
-use crate::{RawErrno, syscall2, syscall3, syscall5};
+use crate::{RawErrno, syscall2, syscall3, syscall4, syscall5};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 #[cfg(target_arch = "x86_64")]
 const SYS_PRCTL: usize = 157;
@@ -25,13 +26,36 @@ const SYS_SETRLIMIT: usize = 160;
 #[cfg(target_arch = "aarch64")]
 const SYS_PRLIMIT64: usize = 261;
 
+#[cfg(target_arch = "x86_64")]
+const SYS_UNSHARE: usize = 272;
+#[cfg(target_arch = "aarch64")]
+const SYS_UNSHARE: usize = 97;
+
 /// `SYS_close_range` is 436 on all modern Linux architectures (Linux 5.9+).
 const SYS_CLOSE_RANGE: usize = 436;
+/// `SYS_openat2` is 437 on all modern Linux architectures (Linux 5.6+).
+const SYS_OPENAT2: usize = 437;
 
 const PR_SET_PDEATHSIG: usize = 1;
 const PR_SET_DUMPABLE: usize = 4;
 const PR_CAPBSET_DROP: usize = 24;
 const PR_SET_NO_NEW_PRIVS: usize = 38;
+const PR_SCHED_CORE: usize = 62;
+const PR_SCHED_CORE_CREATE: usize = 1;
+const PR_SCHED_CORE_SCOPE_THREAD_GROUP: usize = 1;
+
+/// `openat2(2)` resolve flags (`<linux/openat2.h>`).
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+
+/// Kernel `struct open_how` (24 bytes) for `openat2(2)`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
 
 /// Mark all FDs in `[first, last]` as `O_CLOEXEC` atomically.
 pub const CLOSE_RANGE_CLOEXEC: usize = 1 << 2;
@@ -204,4 +228,72 @@ pub unsafe fn install_seccomp_filter(flags: usize, prog: &SockFprog) -> Result<u
         )
     };
     RawErrno::from_raw_ret(ret)
+}
+
+/// Enable Linux Core Scheduling (`PR_SCHED_CORE_CREATE`) for SMT side-channel isolation
+/// (Spectre/MDS mitigation across sibling hyperthreads).
+pub fn enable_core_scheduling() -> Result<(), RawErrno> {
+    let ret = unsafe {
+        syscall5(
+            SYS_PRCTL,
+            PR_SCHED_CORE,
+            PR_SCHED_CORE_CREATE,
+            0,
+            PR_SCHED_CORE_SCOPE_THREAD_GROUP,
+            0,
+        )
+    };
+    RawErrno::from_raw_ret(ret).map(|_| ())
+}
+
+/// Open an `O_PATH | O_CLOEXEC` FD using `openat2(2)` with strict `resolve` flags
+/// (e.g. `RESOLVE_NO_SYMLINKS` to eliminate symlink-swap TOCTOU races).
+pub fn openat2_path(dirfd: i32, path: &core::ffi::CStr, resolve: u64) -> Result<OwnedFd, RawErrno> {
+    let flags = (crate::rustix::fs::OFlags::PATH | crate::rustix::fs::OFlags::CLOEXEC).bits();
+    let how = OpenHow {
+        flags: flags as u64,
+        mode: 0,
+        resolve,
+    };
+    let ret = unsafe {
+        syscall4(
+            SYS_OPENAT2,
+            dirfd as usize,
+            path.as_ptr() as usize,
+            &how as *const OpenHow as usize,
+            core::mem::size_of::<OpenHow>(),
+        )
+    };
+    let fd = RawErrno::from_raw_ret(ret)? as RawFd;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Call `unshare(2)` without libc/allocation (used for `CLONE_NEWTIME` inside `child_main`).
+pub fn unshare_raw(flags: u64) -> Result<(), RawErrno> {
+    let ret = unsafe { syscall2(SYS_UNSHARE, flags as usize, 0) };
+    RawErrno::from_raw_ret(ret).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openat2_enforces_resolve_no_symlinks() {
+        assert_eq!(core::mem::size_of::<OpenHow>(), 24);
+        let fd = openat2_path(-100, c"/usr", RESOLVE_NO_SYMLINKS).expect("open /usr with openat2");
+        drop(fd);
+
+        let base = std::env::temp_dir().join(format!("rsb-openat2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("real");
+        let link = base.join("sym");
+        std::fs::write(&target, b"ok").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_c = std::ffi::CString::new(link.to_string_lossy().as_bytes()).unwrap();
+        let res = openat2_path(-100, &link_c, RESOLVE_NO_SYMLINKS);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(res.unwrap_err(), RawErrno(40)); // ELOOP
+    }
 }

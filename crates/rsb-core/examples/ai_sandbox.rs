@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             res.stdout.trim()
         );
     }
-    pool.shutdown();
+    pool.shutdown()?;
 
     Ok(())
 }

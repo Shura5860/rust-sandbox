@@ -27,6 +27,14 @@ pub struct FsRule {
     pub access: AccessMode,
 }
 
+/// A single custom host-to-sandbox bind mount (`--bind src:dst[:ro|rw]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindMount {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub read_only: bool,
+}
+
 /// Linux namespace isolation configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamespaceConfig {
@@ -34,6 +42,8 @@ pub struct NamespaceConfig {
     pub enabled: bool,
     /// Isolate network in a new empty network namespace (`CLONE_NEWNET`).
     pub isolate_network: bool,
+    /// Isolate system clocks in a dedicated time namespace (`CLONE_NEWTIME`).
+    pub isolate_time: bool,
 }
 
 impl Default for NamespaceConfig {
@@ -41,6 +51,44 @@ impl Default for NamespaceConfig {
         Self {
             enabled: true,
             isolate_network: true,
+            isolate_time: false,
+        }
+    }
+}
+
+/// Host GPU / AI accelerator device passthrough mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuPassthrough {
+    /// Do not expose GPU or accelerator devices (default).
+    #[default]
+    None,
+    /// Expose DRM/DRI render & card nodes (`/dev/dri/renderD*`, `/dev/dri/card*`, `/dev/kfd`).
+    Dri,
+    /// Expose NVIDIA device nodes (`/dev/nvidia*`).
+    Nvidia,
+    /// Expose all detected GPU/accelerator device nodes (`Dri` + `Nvidia`).
+    All,
+}
+
+impl GpuPassthrough {
+    pub fn parse(s: &str) -> Result<Self, SandboxError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "dri" | "render" | "amd" | "intel" => Ok(Self::Dri),
+            "nvidia" | "cuda" => Ok(Self::Nvidia),
+            "all" | "auto" => Ok(Self::All),
+            other => Err(SandboxError::InvalidPolicy(format!(
+                "invalid gpu passthrough mode '{other}' (expected none, dri, nvidia, or all)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dri => "dri",
+            Self::Nvidia => "nvidia",
+            Self::All => "all",
         }
     }
 }
@@ -59,6 +107,13 @@ pub struct SandboxPolicy {
     pub landlock_enabled: bool,
     pub fs_rules: Vec<FsRule>,
     pub ephemeral_cow: Vec<PathBuf>,
+    pub cow_tmpfs_size_bytes: Option<u64>,
+    pub bind_mounts: Vec<BindMount>,
+    pub mask_paths: Vec<PathBuf>,
+    pub isolated_tmp_bytes: Option<u64>,
+    pub core_scheduling: bool,
+    pub pdeathsig: bool,
+    pub gpu_passthrough: GpuPassthrough,
     pub seccomp: SeccompPolicy,
     pub limits: ResourceLimits,
 }
@@ -85,6 +140,13 @@ impl SandboxBuilder {
                 landlock_enabled: true,
                 fs_rules: Vec::new(),
                 ephemeral_cow: Vec::new(),
+                cow_tmpfs_size_bytes: None,
+                bind_mounts: Vec::new(),
+                mask_paths: Vec::new(),
+                isolated_tmp_bytes: None,
+                core_scheduling: true,
+                pdeathsig: true,
+                gpu_passthrough: GpuPassthrough::None,
                 seccomp: SeccompPolicy::default(),
                 limits: ResourceLimits::default(),
             },
@@ -333,10 +395,110 @@ impl SandboxBuilder {
         self
     }
 
+    /// Cap the maximum size (in bytes) any single file created by the sandbox may reach (`RLIMIT_FSIZE`).
+    pub fn rlimit_fsize_bytes(mut self, max_bytes: u64) -> Self {
+        self.policy.limits.rlimit_fsize_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Cap the maximum size (in MiB) any single file created by the sandbox may reach (`RLIMIT_FSIZE`).
+    pub fn rlimit_fsize_mb(self, mib: u64) -> Self {
+        self.rlimit_fsize_bytes(mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Back `--cow` OverlayFS upper/work directories with a size-capped `tmpfs` (in bytes)
+    /// inside the child's mount namespace to prevent host storage/RAM exhaustion.
+    pub fn cow_tmpfs_size_bytes(mut self, bytes: u64) -> Self {
+        self.policy.cow_tmpfs_size_bytes = Some(bytes);
+        self
+    }
+
+    /// Back `--cow` OverlayFS upper/work directories with a size-capped `tmpfs` (in MiB).
+    pub fn cow_tmpfs_size_mb(self, mib: u64) -> Self {
+        self.cow_tmpfs_size_bytes(mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Bind-mount host `src` to sandbox `dst` inside the child mount namespace,
+    /// adding the corresponding Landlock rule on `dst`.
+    pub fn bind_mount(
+        mut self,
+        src: impl Into<PathBuf>,
+        dst: impl Into<PathBuf>,
+        read_only: bool,
+    ) -> Self {
+        let dst_path = dst.into();
+        self.policy.bind_mounts.push(BindMount {
+            src: src.into(),
+            dst: dst_path.clone(),
+            read_only,
+        });
+        self.policy.fs_rules.push(FsRule {
+            path: dst_path,
+            access: if read_only {
+                AccessMode::ReadExec
+            } else {
+                AccessMode::ReadWrite
+            },
+        });
+        self
+    }
+
+    /// Hide/mask sensitive file or directory `path` inside the child mount namespace
+    /// (bind-mounted `/dev/null` for files, empty read-only `tmpfs` for directories).
+    pub fn mask(mut self, path: impl Into<PathBuf>) -> Self {
+        self.policy.mask_paths.push(path.into());
+        self
+    }
+
+    /// Mount an isolated, size-capped `tmpfs` at `/tmp` inside the child mount namespace.
+    pub fn isolated_tmp_bytes(mut self, bytes: u64) -> Self {
+        self.policy.isolated_tmp_bytes = Some(bytes);
+        self.policy.fs_rules.push(FsRule {
+            path: PathBuf::from("/tmp"),
+            access: AccessMode::ReadWrite,
+        });
+        self
+    }
+
+    /// Mount an isolated, size-capped `tmpfs` at `/tmp` (in MiB).
+    pub fn isolated_tmp_mb(self, mib: u64) -> Self {
+        self.isolated_tmp_bytes(mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Enable or disable Linux time namespace isolation (`CLONE_NEWTIME`).
+    pub fn isolate_time(mut self, enable: bool) -> Self {
+        self.policy.namespaces.isolate_time = enable;
+        self
+    }
+
+    /// Enable or disable best-effort `PR_SCHED_CORE` SMT side-channel scheduling isolation.
+    pub fn core_scheduling(mut self, enable: bool) -> Self {
+        self.policy.core_scheduling = enable;
+        self
+    }
+
+    /// Enable or disable killing the child with `SIGKILL` (`PR_SET_PDEATHSIG`) when the parent exits.
+    /// Defaults to `true`; OCI `start` sets `false` so detached containers outlive `rsb oci start`.
+    pub fn pdeathsig(mut self, enable: bool) -> Self {
+        self.policy.pdeathsig = enable;
+        self
+    }
+
+    /// Expose selected host GPU / AI accelerator device nodes (`/dev/dri/*`, `/dev/nvidia*`).
+    pub fn gpu_passthrough(mut self, mode: GpuPassthrough) -> Self {
+        self.policy.gpu_passthrough = mode;
+        self
+    }
+
     /// If `true`, return an error when Cgroups v2 limits are requested without delegation.
     pub fn strict_cgroup(mut self, strict: bool) -> Self {
         self.policy.limits.strict_cgroup = strict;
         self
+    }
+
+    /// Borrow the underlying declarative policy.
+    pub fn policy(&self) -> &SandboxPolicy {
+        &self.policy
     }
 
     /// Pre-compile the policy into a zero-allocation-child `PreparedSandbox`.

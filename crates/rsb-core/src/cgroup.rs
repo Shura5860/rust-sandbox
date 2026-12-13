@@ -6,6 +6,7 @@
 //! enforces quotas *before* the child executes user code, reads `memory.peak` on exit,
 //! and removes the leaf cgroup on `Drop`.
 
+use crate::error::SandboxError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,8 @@ pub struct ResourceLimits {
     pub timeout: Option<Duration>,
     /// Open file descriptor soft/hard limit (`RLIMIT_NOFILE`, defaults to `256`).
     pub rlimit_nofile: Option<u64>,
+    /// Maximum file size any single file can grow to (`RLIMIT_FSIZE` in bytes).
+    pub rlimit_fsize_bytes: Option<u64>,
     /// If `true`, fail when Cgroups v2 limits are requested but the host cgroup is not writable.
     /// If `false` (default), gracefully skip cgroup enforcement and report `cgroup_active = false`.
     pub strict_cgroup: bool,
@@ -47,6 +50,7 @@ impl ResourceLimits {
 #[derive(Debug)]
 pub struct CgroupGuard {
     dir: PathBuf,
+    quotas_active: bool,
 }
 
 impl CgroupGuard {
@@ -55,91 +59,137 @@ impl CgroupGuard {
     /// Returns `Ok(Some(guard))` if created, `Ok(None)` if no cgroup quotas were
     /// requested or if cgroup v2 is not delegated and `strict_cgroup == false`.
     pub fn create(limits: &ResourceLimits) -> Result<Option<Self>, std::io::Error> {
-        if !limits.has_cgroup_quotas() {
+        Self::create_inner(limits, false)
+    }
+
+    pub(crate) fn create_for_sandbox(
+        limits: &ResourceLimits,
+        require_process_cleanup: bool,
+    ) -> Result<Option<Self>, std::io::Error> {
+        Self::create_inner(limits, require_process_cleanup)
+    }
+
+    fn create_inner(
+        limits: &ResourceLimits,
+        require_process_cleanup: bool,
+    ) -> Result<Option<Self>, std::io::Error> {
+        if !limits.has_cgroup_quotas() && !require_process_cleanup {
             return Ok(None);
         }
 
         let Some(parent_dir) = find_writable_cgroup_v2_dir_for(limits) else {
-            if limits.strict_cgroup {
+            if limits.strict_cgroup || require_process_cleanup {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "no writable delegated Cgroups v2 directory found under /sys/fs/cgroup",
+                    if require_process_cleanup {
+                        "strict timeout cleanup requires a writable delegated Cgroups v2 directory"
+                    } else {
+                        "no writable delegated Cgroups v2 directory found under /sys/fs/cgroup"
+                    },
                 ));
             }
             return Ok(None);
         };
 
-        let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let leaf = parent_dir.join(format!("rsb-{}-{}", std::process::id(), seq));
-        if let Err(e) = fs::create_dir(&leaf) {
-            if limits.strict_cgroup {
-                return Err(e);
-            }
-            return Ok(None);
-        }
-
-        let guard = Self { dir: leaf };
-        let mut applied_any = false;
-
-        // Apply configured limits. Track whether at least one quota file actually succeeded
-        // so we never falsely report `cgroup_active = true` when the parent cgroup lacks
-        // delegated controllers (e.g. Cgroups v2 "no internal processes" rule).
-        if let Some(mem) = limits.memory_max_bytes {
-            match fs::write(guard.dir.join("memory.max"), format!("{mem}\n")) {
-                Ok(()) => {
-                    applied_any = true;
-                    // Best-effort disable swap so memory-limited sandboxes cannot evade
-                    // OOM enforcement by spilling gigabytes into host swap.
-                    let _ = fs::write(guard.dir.join("memory.swap.max"), b"0\n");
+        let guard = match Self::create_leaf(&parent_dir) {
+            Ok(guard) => guard,
+            Err(error) if limits.strict_cgroup || require_process_cleanup => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let applied = match apply_quotas(&guard.dir, limits) {
+            Ok(applied) => applied,
+            Err(error) => {
+                match quota_failure_disposition(limits.strict_cgroup, require_process_cleanup) {
+                    QuotaFailureDisposition::Fail => return Err(error),
+                    QuotaFailureDisposition::Skip => {
+                        drop(guard);
+                        return Ok(None);
+                    }
+                    QuotaFailureDisposition::CleanupOnly => {
+                        drop(guard);
+                        return Self::create_cleanup_only(&parent_dir).map(Some);
+                    }
                 }
-                Err(e) if limits.strict_cgroup => return Err(e),
-                Err(_) => {}
+            }
+        };
+
+        if limits.has_cgroup_quotas() && !applied {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "none of the requested Cgroups v2 quotas could be applied",
+            );
+            match quota_failure_disposition(limits.strict_cgroup, require_process_cleanup) {
+                QuotaFailureDisposition::Fail => return Err(error),
+                QuotaFailureDisposition::Skip => return Ok(None),
+                QuotaFailureDisposition::CleanupOnly => {
+                    return Self::create_cleanup_only(&parent_dir).map(Some);
+                }
             }
         }
 
-        if let Some(pids) = limits.pids_max {
-            match fs::write(guard.dir.join("pids.max"), format!("{pids}\n")) {
-                Ok(()) => applied_any = true,
-                Err(e) if limits.strict_cgroup => return Err(e),
-                Err(_) => {}
-            }
+        let mut guard = guard;
+        guard.quotas_active = applied;
+        if require_process_cleanup {
+            Self::validate_cleanup_support(&guard)?;
         }
-
-        if let Some(pct) = limits.cpu_quota_percent {
-            // Standard 100ms (100_000us) CFS period
-            let period_us: u64 = 100_000;
-            let quota_us: u64 = (pct as u64).saturating_mul(1_000).max(1_000);
-            match fs::write(guard.dir.join("cpu.max"), format!("{quota_us} {period_us}\n")) {
-                Ok(()) => applied_any = true,
-                Err(e) if limits.strict_cgroup => return Err(e),
-                Err(_) => {}
-            }
-        }
-
-        if let Some((maj, min, rbps, wbps)) = limits.io_max_bps {
-            let r_str = rbps
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "max".to_string());
-            let w_str = wbps
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "max".to_string());
-            match fs::write(
-                guard.dir.join("io.max"),
-                format!("{maj}:{min} rbps={r_str} wbps={w_str}\n"),
-            ) {
-                Ok(()) => applied_any = true,
-                Err(e) if limits.strict_cgroup => return Err(e),
-                Err(_) => {}
-            }
-        }
-
-        if !applied_any {
-            // Drop `guard` to remove the empty leaf directory and report cgroup inactive.
-            drop(guard);
-            return Ok(None);
-        }
-
         Ok(Some(guard))
+    }
+
+    fn create_leaf(parent_dir: &Path) -> Result<Self, std::io::Error> {
+        let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let leaf = parent_dir.join(format!("rsb-{}-{seq}", std::process::id()));
+        fs::create_dir(&leaf)?;
+        Ok(Self {
+            dir: leaf,
+            quotas_active: false,
+        })
+    }
+
+    fn create_cleanup_only(parent_dir: &Path) -> Result<Self, std::io::Error> {
+        let guard = Self::create_leaf(parent_dir)?;
+        Self::validate_cleanup_support(&guard)?;
+        Ok(guard)
+    }
+
+    fn validate_cleanup_support(guard: &Self) -> Result<(), std::io::Error> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(guard.dir.join("cgroup.kill"))
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("strict timeout cleanup requires writable cgroup.kill: {e}"),
+                )
+            })?;
+        fs::read_to_string(guard.dir.join("cgroup.events")).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("strict timeout cleanup requires readable cgroup.events: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn quotas_active(&self) -> bool {
+        self.quotas_active
+    }
+
+    pub(crate) fn kill_all_and_wait(&self) -> Result<(), std::io::Error> {
+        fs::write(self.dir.join("cgroup.kill"), b"1\n")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = fs::read_to_string(self.dir.join("cgroup.events"))?;
+            if events.lines().any(|line| line.trim() == "populated 0") {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sandbox cgroup remained populated after cgroup.kill",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Move `pid` into this cgroup by writing to `cgroup.procs`.
@@ -170,13 +220,41 @@ impl CgroupGuard {
     pub fn path(&self) -> &Path {
         &self.dir
     }
+
+    /// Freeze all processes in this cgroup (`cgroup.freeze = 1`).
+    pub fn freeze(&self) -> Result<(), SandboxError> {
+        freeze_cgroup_dir(&self.dir)
+    }
+
+    /// Thaw (resume) all processes in this cgroup (`cgroup.freeze = 0`).
+    pub fn thaw(&self) -> Result<(), SandboxError> {
+        thaw_cgroup_dir(&self.dir)
+    }
+}
+
+/// Freeze all processes inside a cgroups v2 directory by writing `1` to `cgroup.freeze`.
+pub fn freeze_cgroup_dir(dir: &Path) -> Result<(), SandboxError> {
+    fs::write(dir.join("cgroup.freeze"), b"1\n").map_err(|e| {
+        SandboxError::InvalidPolicy(format!(
+            "cannot freeze cgroup '{}': {e}",
+            dir.join("cgroup.freeze").display()
+        ))
+    })
+}
+
+/// Thaw all processes inside a cgroups v2 directory by writing `0` to `cgroup.freeze`.
+pub fn thaw_cgroup_dir(dir: &Path) -> Result<(), SandboxError> {
+    fs::write(dir.join("cgroup.freeze"), b"0\n").map_err(|e| {
+        SandboxError::InvalidPolicy(format!(
+            "cannot thaw cgroup '{}': {e}",
+            dir.join("cgroup.freeze").display()
+        ))
+    })
 }
 
 impl Drop for CgroupGuard {
     fn drop(&mut self) {
-        // Best-effort kill any lingering processes in the cgroup (Linux 5.14+)
-        // so `remove_dir` does not fail with EBUSY and leak the cgroup directory.
-        let _ = fs::write(self.dir.join("cgroup.kill"), b"1");
+        let _ = self.kill_all_and_wait();
         let _ = fs::remove_dir(&self.dir);
     }
 }
@@ -235,10 +313,10 @@ fn has_requested_controllers(dir: &Path, limits: &ResourceLimits) -> bool {
         return true;
     }
     let has = |name: &str| enabled.contains(&name);
-    (limits.memory_max_bytes.is_some() && has("memory"))
-        || (limits.pids_max.is_some() && has("pids"))
-        || (limits.cpu_quota_percent.is_some() && has("cpu"))
-        || (limits.io_max_bps.is_some() && has("io"))
+    (!limits.memory_max_bytes.is_some() || has("memory"))
+        && (!limits.pids_max.is_some() || has("pids"))
+        && (!limits.cpu_quota_percent.is_some() || has("cpu"))
+        && (!limits.io_max_bps.is_some() || has("io"))
 }
 
 fn is_procs_writable(dir: &Path) -> bool {
@@ -260,6 +338,64 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaFailureDisposition {
+    Fail,
+    Skip,
+    CleanupOnly,
+}
+
+fn quota_failure_disposition(
+    strict_cgroup: bool,
+    require_process_cleanup: bool,
+) -> QuotaFailureDisposition {
+    if strict_cgroup {
+        QuotaFailureDisposition::Fail
+    } else if require_process_cleanup {
+        QuotaFailureDisposition::CleanupOnly
+    } else {
+        QuotaFailureDisposition::Skip
+    }
+}
+
+fn apply_quotas(dir: &Path, limits: &ResourceLimits) -> Result<bool, std::io::Error> {
+    let mut applied_any = false;
+
+    if let Some(mem) = limits.memory_max_bytes {
+        fs::write(dir.join("memory.max"), format!("{mem}\n"))?;
+        match fs::write(dir.join("memory.swap.max"), b"0\n") {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        applied_any = true;
+    }
+    if let Some(pids) = limits.pids_max {
+        fs::write(dir.join("pids.max"), format!("{pids}\n"))?;
+        applied_any = true;
+    }
+    if let Some(pct) = limits.cpu_quota_percent {
+        let period_us: u64 = 100_000;
+        let quota_us: u64 = (pct as u64).saturating_mul(1_000).max(1_000);
+        fs::write(dir.join("cpu.max"), format!("{quota_us} {period_us}\n"))?;
+        applied_any = true;
+    }
+    if let Some((maj, min, rbps, wbps)) = limits.io_max_bps {
+        let r_str = rbps
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "max".to_string());
+        let w_str = wbps
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "max".to_string());
+        fs::write(
+            dir.join("io.max"),
+            format!("{maj}:{min} rbps={r_str} wbps={w_str}\n"),
+        )?;
+        applied_any = true;
+    }
+    Ok(applied_any)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +405,76 @@ mod tests {
         let lim = ResourceLimits::default();
         assert!(!lim.has_cgroup_quotas());
         assert!(CgroupGuard::create(&lim).unwrap().is_none());
+    }
+
+    #[test]
+    fn quota_failure_preserves_required_cleanup_boundary() {
+        assert_eq!(
+            quota_failure_disposition(false, true),
+            QuotaFailureDisposition::CleanupOnly
+        );
+        assert_eq!(
+            quota_failure_disposition(true, true),
+            QuotaFailureDisposition::Fail
+        );
+        assert_eq!(
+            quota_failure_disposition(false, false),
+            QuotaFailureDisposition::Skip
+        );
+    }
+
+    #[test]
+    fn quota_application_is_all_or_none() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "rsb-cgroup-quota-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("memory.max"), b"").unwrap();
+        fs::write(base.join("memory.swap.max"), b"").unwrap();
+        fs::create_dir(base.join("pids.max")).unwrap();
+
+        let limits = ResourceLimits {
+            memory_max_bytes: Some(64 * 1024 * 1024),
+            pids_max: Some(32),
+            ..Default::default()
+        };
+        assert!(apply_quotas(&base, &limits).is_err());
+        assert_eq!(
+            fs::read_to_string(base.join("memory.max")).unwrap(),
+            "67108864\n"
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn memory_quota_tolerates_missing_swap_max_file() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "rsb-cgroup-noswap-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("memory.max"), b"").unwrap();
+
+        let limits = ResourceLimits {
+            memory_max_bytes: Some(32 * 1024 * 1024),
+            ..Default::default()
+        };
+        assert!(apply_quotas(&base, &limits).expect("missing memory.swap.max should be tolerated"));
+        assert_eq!(
+            fs::read_to_string(base.join("memory.max")).unwrap(),
+            "33554432\n"
+        );
+
+        let _ = fs::remove_dir_all(base);
     }
 }

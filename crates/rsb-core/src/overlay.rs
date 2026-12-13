@@ -42,7 +42,11 @@ pub struct CowChange {
 pub(crate) struct PreparedCowMount {
     pub target_path: PathBuf,
     pub target_cstr: CString,
+    pub slot_cstr: CString,
     pub upper_dir: PathBuf,
+    pub upper_cstr: CString,
+    pub work_cstr: CString,
+    pub tmpfs_opts_cstr: Option<CString>,
     pub options_cstr: CString,
 }
 
@@ -56,7 +60,14 @@ pub(crate) struct CowSession {
 
 impl CowSession {
     /// Create ephemeral `upper/` and `work/` directories for each CoW target.
-    pub fn create(targets: &[PathBuf]) -> Result<Option<Self>, std::io::Error> {
+    ///
+    /// When `tmpfs_size_bytes` is `Some(bytes)`, pre-compiles `tmpfs` mount options
+    /// (`size=<bytes>,mode=0700`) so `child_main` can mount a size-capped `tmpfs`
+    /// over `slot` inside its mount namespace before mounting OverlayFS.
+    pub fn create(
+        targets: &[PathBuf],
+        tmpfs_size_bytes: Option<u64>,
+    ) -> Result<Option<Self>, std::io::Error> {
         if targets.is_empty() {
             return Ok(None);
         }
@@ -79,6 +90,19 @@ impl CowSession {
                 .create(&staging_root)?;
         }
 
+        let tmpfs_opts_cstr = match tmpfs_size_bytes {
+            Some(bytes) => {
+                let opts = format!("size={bytes},mode=0700");
+                Some(CString::new(opts.as_bytes()).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "tmpfs mount options contain NUL byte",
+                    )
+                })?)
+            }
+            None => None,
+        };
+
         let mut mounts = Vec::with_capacity(targets.len());
         for (idx, raw_target) in targets.iter().enumerate() {
             let target = fs::canonicalize(raw_target)?;
@@ -92,12 +116,19 @@ impl CowSession {
                 std::fs::DirBuilder::new().mode(0o700).create(&work)?;
             }
 
-            let target_cstr = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "CoW target path contains NUL byte",
-                )
-            })?;
+            let to_cstr = |p: &Path, label: &str| -> Result<CString, std::io::Error> {
+                CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{label} contains NUL byte"),
+                    )
+                })
+            };
+
+            let target_cstr = to_cstr(&target, "CoW target path")?;
+            let slot_cstr = to_cstr(&slot, "CoW slot path")?;
+            let upper_cstr = to_cstr(&upper, "CoW upper path")?;
+            let work_cstr = to_cstr(&work, "CoW work path")?;
 
             // `userxattr` enables unprivileged OverlayFS inside a user namespace (Linux 5.11+).
             let options = format!(
@@ -116,7 +147,11 @@ impl CowSession {
             mounts.push(PreparedCowMount {
                 target_path: target,
                 target_cstr,
+                slot_cstr,
                 upper_dir: upper,
+                upper_cstr,
+                work_cstr,
+                tmpfs_opts_cstr: tmpfs_opts_cstr.clone(),
                 options_cstr,
             });
         }
@@ -382,5 +417,63 @@ mod tests {
         assert_eq!(changes[2].kind, CowChangeKind::Added);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_upper_diff_reports_opaque_directory_deletions() {
+        let base = std::env::temp_dir().join(format!("rsb-cow-opaque-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lower = base.join("lower");
+        let upper = base.join("upper");
+        fs::create_dir_all(lower.join("tree/sub")).unwrap();
+        fs::create_dir_all(upper.join("tree")).unwrap();
+        fs::write(lower.join("tree/root.txt"), "old").unwrap();
+        fs::write(lower.join("tree/sub/nested.txt"), "old").unwrap();
+
+        if !set_opaque_xattr(&upper.join("tree")) {
+            eprintln!("skipping opaque-directory test: user overlay xattrs unsupported");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let mut changes = Vec::new();
+        collect_upper_diff(&lower, &upper, Path::new(""), &mut changes);
+        changes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| (change.rel_path.clone(), change.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (PathBuf::from("tree/root.txt"), CowChangeKind::Deleted),
+                (PathBuf::from("tree/sub"), CowChangeKind::Deleted),
+                (PathBuf::from("tree/sub/nested.txt"), CowChangeKind::Deleted),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn set_opaque_xattr(path: &Path) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        const SYS_LSETXATTR: usize = 189;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_LSETXATTR: usize = 6;
+
+        let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        rsb_sys::RawErrno::from_raw_ret(unsafe {
+            rsb_sys::syscall5(
+                SYS_LSETXATTR,
+                path_c.as_ptr() as usize,
+                c"user.overlay.opaque".as_ptr() as usize,
+                c"y".as_ptr() as usize,
+                1,
+                0,
+            )
+        })
+        .is_ok()
     }
 }

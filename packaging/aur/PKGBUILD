@@ -1,0 +1,31 @@
+# Maintainer: Shura5860
+pkgname=rsb-sandbox
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Zero-C-dependency Linux process sandbox (Namespaces, Landlock, Seccomp-BPF, Cgroups v2)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Shura5860/rust-sandbox"
+license=('MIT' 'Apache-2.0')
+depends=('gcc-libs')
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Shura5860/rust-sandbox/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # Run `updpkgsums` against the tagged release tarball before uploading to AUR.
+
+build() {
+  cd "rust-sandbox-$pkgver"
+  cargo build --release --locked -p rsb-cli -p rsb-ffi
+}
+
+check() {
+  cd "rust-sandbox-$pkgver"
+  cargo test --locked --workspace
+}
+
+package() {
+  cd "rust-sandbox-$pkgver"
+  install -Dm755 "target/release/rsb" "$pkgdir/usr/bin/rsb"
+  install -Dm755 "target/release/librsb_ffi.so" "$pkgdir/usr/lib/librsb_ffi.so"
+  install -Dm644 "bindings/c/rsb.h" "$pkgdir/usr/include/rsb.h"
+  install -Dm644 "LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 "LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}

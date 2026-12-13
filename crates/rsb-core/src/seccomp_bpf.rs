@@ -24,6 +24,7 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
+#[cfg(target_arch = "x86_64")]
 const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 
@@ -54,7 +55,8 @@ pub const EPERM: u16 = 1;
 const ENOSYS: u16 = 38;
 
 // Namespace creation flags disallowed in `clone(flags, ...)` inside the sandbox
-const CLONE_NS_FLAGS: u32 = 0x0002_0000 // CLONE_NEWNS
+const CLONE_NS_FLAGS: u32 = 0x0000_0080 // CLONE_NEWTIME
+    | 0x0002_0000 // CLONE_NEWNS
     | 0x0200_0000 // CLONE_NEWCGROUP
     | 0x0400_0000 // CLONE_NEWUTS
     | 0x0800_0000 // CLONE_NEWIPC
@@ -122,6 +124,7 @@ pub mod nr {
     pub const PIDFD_GETFD: u32 = 438;
     pub const PROCESS_MADVISE: u32 = 440;
     pub const MOUNT_SETATTR: u32 = 442;
+    pub const MEMFD_SECRET: u32 = 447;
     pub const PROCESS_MRELEASE: u32 = 448;
 }
 
@@ -174,6 +177,7 @@ pub mod nr {
     pub const PIDFD_GETFD: u32 = 438;
     pub const PROCESS_MADVISE: u32 = 440;
     pub const MOUNT_SETATTR: u32 = 442;
+    pub const MEMFD_SECRET: u32 = 447;
     pub const PROCESS_MRELEASE: u32 = 448;
 }
 
@@ -352,6 +356,7 @@ impl SeccompPolicy {
                 nr::FSMOUNT,
                 nr::FSPICK,
                 nr::MOUNT_SETATTR,
+                nr::MEMFD_SECRET,
                 nr::PIDFD_GETFD,
                 nr::PROCESS_MADVISE,
                 nr::PROCESS_MRELEASE,
@@ -478,7 +483,10 @@ mod tests {
     fn default_policy_compiles_valid_bpf() {
         let insns = SeccompPolicy::default().compile();
         assert!(insns.len() > 30, "expected hardened BPF program");
-        assert!(insns.len() < 4096, "BPF program must stay under kernel BPF_MAXINSNS");
+        assert!(
+            insns.len() < 4096,
+            "BPF program must stay under kernel BPF_MAXINSNS"
+        );
         assert_eq!(insns[0].code, BPF_LD | BPF_W | BPF_ABS);
         assert_eq!(insns[0].k, OFFSET_ARCH);
         assert_eq!(insns.last().unwrap().code, BPF_RET | BPF_K);
@@ -498,9 +506,6 @@ mod tests {
         };
         let insns = p.compile();
         assert_eq!(insns.last().unwrap().code, BPF_RET | BPF_K);
-        assert_eq!(
-            insns.last().unwrap().k,
-            SECCOMP_RET_ERRNO | (EPERM as u32)
-        );
+        assert_eq!(insns.last().unwrap().k, SECCOMP_RET_ERRNO | (EPERM as u32));
     }
 }

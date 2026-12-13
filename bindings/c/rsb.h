@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 
+/* Returns the stable C ABI version contract (currently 1). */
+uint32_t rsb_abi_version(void);
+
 /* Returns static NUL-terminated version string. Do NOT free. */
 const char *rsb_version(void);
 
@@ -17,6 +20,8 @@ int32_t rsb_landlock_abi(void);
 
 /*
  * Run a sandboxed command and return a newly allocated JSON report string.
+ * The report includes effective `namespaces_active`, `landlock_abi`,
+ * `seccomp_active`, `seccomp_bpf_insns`, and `cgroup_active` values.
  * Free the returned pointer with `rsb_string_free`.
  */
 char *rsb_exec_json(

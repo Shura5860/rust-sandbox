@@ -23,31 +23,46 @@
 //! ```
 
 use crate::error::SandboxError;
-use crate::policy::SandboxBuilder;
+use crate::policy::{BindMount, GpuPassthrough, SandboxBuilder};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Current supported `sandbox.toml` schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Declarative sandbox profile backed by `sandbox.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxProfile {
+    pub schema_version: u32,
     pub namespaces: bool,
     pub landlock: bool,
     pub seccomp: bool,
     pub allow_network: bool,
     pub auto_system_runtime: bool,
+    pub isolate_time: bool,
+    pub gpu: GpuPassthrough,
     pub hostname: Option<String>,
     pub memory_mb: Option<u64>,
     pub pids: Option<u32>,
     pub cpu_pct: Option<u32>,
+    pub fsize_mb: Option<u64>,
+    pub cow_size_mb: Option<u64>,
+    pub isolated_tmp_mb: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub ro: Vec<PathBuf>,
     pub ro_data: Vec<PathBuf>,
     pub rw: Vec<PathBuf>,
     pub ephemeral_cow: Vec<PathBuf>,
+    pub bind: Vec<String>,
+    pub mask: Vec<PathBuf>,
     pub rootfs: Option<PathBuf>,
     pub allow_domains: Vec<String>,
     pub allow_cidrs: Vec<String>,
+    pub inject_headers: Vec<String>,
+    pub port_forwards: Vec<String>,
     pub transparent_tap: bool,
+    pub max_egress_bps: Option<u64>,
+    pub max_ingress_bps: Option<u64>,
     /// Optional strict Seccomp-BPF syscall allowlist (from `rsb learn --strict`).
     pub allow_syscalls: Option<Vec<u32>>,
 }
@@ -55,24 +70,36 @@ pub struct SandboxProfile {
 impl Default for SandboxProfile {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             namespaces: true,
             landlock: true,
             seccomp: true,
             allow_network: false,
             auto_system_runtime: true,
+            isolate_time: false,
+            gpu: GpuPassthrough::None,
             hostname: Some("rsb".to_string()),
             memory_mb: None,
             pids: None,
             cpu_pct: None,
+            fsize_mb: None,
+            cow_size_mb: None,
+            isolated_tmp_mb: None,
             timeout_ms: None,
             ro: Vec::new(),
             ro_data: Vec::new(),
             rw: Vec::new(),
             ephemeral_cow: Vec::new(),
+            bind: Vec::new(),
+            mask: Vec::new(),
             rootfs: None,
             allow_domains: Vec::new(),
             allow_cidrs: Vec::new(),
+            inject_headers: Vec::new(),
+            port_forwards: Vec::new(),
             transparent_tap: false,
+            max_egress_bps: None,
+            max_ingress_bps: None,
             allow_syscalls: None,
         }
     }
@@ -173,7 +200,10 @@ impl SandboxProfile {
 
             if line.starts_with('[') && line.ends_with(']') {
                 let sec = line[1..line.len() - 1].trim();
-                if !matches!(sec, "isolation" | "limits" | "filesystem" | "network" | "seccomp") {
+                if !matches!(
+                    sec,
+                    "isolation" | "limits" | "filesystem" | "network" | "seccomp"
+                ) {
                     return Err(SandboxError::InvalidPolicy(format!(
                         "sandbox.toml line {line_no}: unknown section `[{sec}]`"
                     )));
@@ -201,6 +231,15 @@ impl SandboxProfile {
             }
 
             match (section.as_str(), key) {
+                ("", "schema_version") => {
+                    let v = parse_u32(val, line_no)?;
+                    if v != CURRENT_SCHEMA_VERSION {
+                        return Err(SandboxError::InvalidPolicy(format!(
+                            "sandbox.toml line {line_no}: unsupported schema_version {v} (expected {CURRENT_SCHEMA_VERSION})"
+                        )));
+                    }
+                    profile.schema_version = v;
+                }
                 ("isolation", "namespaces") => profile.namespaces = parse_bool(val, line_no)?,
                 ("isolation", "landlock") => profile.landlock = parse_bool(val, line_no)?,
                 ("isolation", "seccomp") => profile.seccomp = parse_bool(val, line_no)?,
@@ -208,10 +247,22 @@ impl SandboxProfile {
                 ("isolation", "auto_system_runtime") => {
                     profile.auto_system_runtime = parse_bool(val, line_no)?
                 }
-                ("isolation", "hostname") => profile.hostname = Some(parse_string(val, line_no)?),
+                ("isolation", "isolate_time") => profile.isolate_time = parse_bool(val, line_no)?,
+                ("isolation", "gpu") => {
+                    profile.gpu = GpuPassthrough::parse(&parse_string(val, line_no)?)?;
+                }
+                ("isolation", "hostname") => {
+                    let h = parse_string(val, line_no)?;
+                    profile.hostname = if h.is_empty() { None } else { Some(h) };
+                }
                 ("limits", "memory_mb") => profile.memory_mb = Some(parse_u64(val, line_no)?),
                 ("limits", "pids") => profile.pids = Some(parse_u32(val, line_no)?),
                 ("limits", "cpu_pct") => profile.cpu_pct = Some(parse_u32(val, line_no)?),
+                ("limits", "fsize_mb") => profile.fsize_mb = Some(parse_u64(val, line_no)?),
+                ("limits", "cow_size_mb") => profile.cow_size_mb = Some(parse_u64(val, line_no)?),
+                ("limits", "isolated_tmp_mb") => {
+                    profile.isolated_tmp_mb = Some(parse_u64(val, line_no)?)
+                }
                 ("limits", "timeout_ms") => profile.timeout_ms = Some(parse_u64(val, line_no)?),
                 ("filesystem", "ro") => profile.ro = parse_path_array(val, line_no)?,
                 ("filesystem", "ro_data") => profile.ro_data = parse_path_array(val, line_no)?,
@@ -219,6 +270,17 @@ impl SandboxProfile {
                 ("filesystem", "ephemeral_cow") => {
                     profile.ephemeral_cow = parse_path_array(val, line_no)?
                 }
+                ("filesystem", "bind") => {
+                    let specs: Vec<String> = parse_path_array(val, line_no)?
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    for spec in &specs {
+                        parse_bind_spec(spec)?;
+                    }
+                    profile.bind = specs;
+                }
+                ("filesystem", "mask") => profile.mask = parse_path_array(val, line_no)?,
                 ("filesystem", "rootfs") => {
                     profile.rootfs = Some(PathBuf::from(parse_string(val, line_no)?))
                 }
@@ -234,8 +296,34 @@ impl SandboxProfile {
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect();
                 }
+                ("network", "inject_headers") => {
+                    let specs: Vec<String> = parse_path_array(val, line_no)?
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    for spec in &specs {
+                        parse_inject_header_spec(spec)?;
+                    }
+                    profile.inject_headers = specs;
+                }
+                ("network", "port_forwards") => {
+                    let specs: Vec<String> = parse_path_array(val, line_no)?
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    for spec in &specs {
+                        parse_port_forward_spec(spec)?;
+                    }
+                    profile.port_forwards = specs;
+                }
                 ("network", "transparent_tap") => {
                     profile.transparent_tap = parse_bool(val, line_no)?;
+                }
+                ("network", "max_egress_bps") => {
+                    profile.max_egress_bps = Some(parse_u64(val, line_no)?);
+                }
+                ("network", "max_ingress_bps") => {
+                    profile.max_ingress_bps = Some(parse_u64(val, line_no)?);
                 }
                 ("seccomp", "mode") => {
                     let mode = parse_string(val, line_no)?;
@@ -276,7 +364,8 @@ impl SandboxProfile {
     /// Serialize this profile to a clean, human-readable `sandbox.toml` string.
     pub fn to_toml(&self) -> String {
         let mut out = String::with_capacity(512);
-        out.push_str("# rust-sandbox security profile\n\n");
+        out.push_str("# rust-sandbox security profile\n");
+        out.push_str(&format!("schema_version = {}\n\n", self.schema_version));
         out.push_str("[isolation]\n");
         out.push_str(&format!("namespaces = {}\n", self.namespaces));
         out.push_str(&format!("landlock = {}\n", self.landlock));
@@ -286,13 +375,23 @@ impl SandboxProfile {
             "auto_system_runtime = {}\n",
             self.auto_system_runtime
         ));
-        if let Some(ref h) = self.hostname {
-            out.push_str(&format!("hostname = \"{}\"\n", escape_toml_str(h)));
+        if self.isolate_time {
+            out.push_str("isolate_time = true\n");
+        }
+        if self.gpu != GpuPassthrough::None {
+            out.push_str(&format!("gpu = \"{}\"\n", self.gpu.as_str()));
+        }
+        match &self.hostname {
+            Some(h) => out.push_str(&format!("hostname = \"{}\"\n", escape_toml_str(h))),
+            None => out.push_str("hostname = \"\"\n"),
         }
 
         if self.memory_mb.is_some()
             || self.pids.is_some()
             || self.cpu_pct.is_some()
+            || self.fsize_mb.is_some()
+            || self.cow_size_mb.is_some()
+            || self.isolated_tmp_mb.is_some()
             || self.timeout_ms.is_some()
         {
             out.push_str("\n[limits]\n");
@@ -304,6 +403,15 @@ impl SandboxProfile {
             }
             if let Some(c) = self.cpu_pct {
                 out.push_str(&format!("cpu_pct = {c}\n"));
+            }
+            if let Some(f) = self.fsize_mb {
+                out.push_str(&format!("fsize_mb = {f}\n"));
+            }
+            if let Some(cs) = self.cow_size_mb {
+                out.push_str(&format!("cow_size_mb = {cs}\n"));
+            }
+            if let Some(it) = self.isolated_tmp_mb {
+                out.push_str(&format!("isolated_tmp_mb = {it}\n"));
             }
             if let Some(t) = self.timeout_ms {
                 out.push_str(&format!("timeout_ms = {t}\n"));
@@ -320,19 +428,60 @@ impl SandboxProfile {
                 format_path_array(&self.ephemeral_cow)
             ));
         }
+        if !self.bind.is_empty() {
+            let bind_paths: Vec<PathBuf> = self.bind.iter().map(PathBuf::from).collect();
+            out.push_str(&format!("bind = {}\n", format_path_array(&bind_paths)));
+        }
+        if !self.mask.is_empty() {
+            out.push_str(&format!("mask = {}\n", format_path_array(&self.mask)));
+        }
         if let Some(ref root) = self.rootfs {
             out.push_str(&format!(
                 "rootfs = \"{}\"\n",
                 escape_toml_str(&root.to_string_lossy())
             ));
         }
-        if !self.allow_domains.is_empty() || !self.allow_cidrs.is_empty() || self.transparent_tap {
+        if !self.allow_domains.is_empty()
+            || !self.allow_cidrs.is_empty()
+            || !self.inject_headers.is_empty()
+            || !self.port_forwards.is_empty()
+            || self.transparent_tap
+            || self.max_egress_bps.is_some()
+            || self.max_ingress_bps.is_some()
+        {
             out.push_str("\n[network]\n");
             let dom_paths: Vec<PathBuf> = self.allow_domains.iter().map(PathBuf::from).collect();
             let cidr_paths: Vec<PathBuf> = self.allow_cidrs.iter().map(PathBuf::from).collect();
-            out.push_str(&format!("allow_domains = {}\n", format_path_array(&dom_paths)));
-            out.push_str(&format!("allow_cidrs = {}\n", format_path_array(&cidr_paths)));
+            out.push_str(&format!(
+                "allow_domains = {}\n",
+                format_path_array(&dom_paths)
+            ));
+            out.push_str(&format!(
+                "allow_cidrs = {}\n",
+                format_path_array(&cidr_paths)
+            ));
+            if !self.inject_headers.is_empty() {
+                let inj_paths: Vec<PathBuf> =
+                    self.inject_headers.iter().map(PathBuf::from).collect();
+                out.push_str(&format!(
+                    "inject_headers = {}\n",
+                    format_path_array(&inj_paths)
+                ));
+            }
+            if !self.port_forwards.is_empty() {
+                let pf_paths: Vec<PathBuf> = self.port_forwards.iter().map(PathBuf::from).collect();
+                out.push_str(&format!(
+                    "port_forwards = {}\n",
+                    format_path_array(&pf_paths)
+                ));
+            }
             out.push_str(&format!("transparent_tap = {}\n", self.transparent_tap));
+            if let Some(bps) = self.max_egress_bps {
+                out.push_str(&format!("max_egress_bps = {bps}\n"));
+            }
+            if let Some(bps) = self.max_ingress_bps {
+                out.push_str(&format!("max_ingress_bps = {bps}\n"));
+            }
         }
         if let Some(ref allow) = self.allow_syscalls {
             out.push_str("\n[seccomp]\n");
@@ -350,6 +499,45 @@ impl SandboxProfile {
     pub fn merge(&mut self, other: &SandboxProfile) {
         self.allow_network |= other.allow_network;
         self.transparent_tap |= other.transparent_tap;
+        self.isolate_time |= other.isolate_time;
+        if self.gpu == GpuPassthrough::None {
+            self.gpu = other.gpu;
+        } else if other.gpu != GpuPassthrough::None && self.gpu != other.gpu {
+            self.gpu = GpuPassthrough::All;
+        }
+        if self.hostname.is_none() {
+            self.hostname = other.hostname.clone();
+        }
+        if self.memory_mb.is_none() {
+            self.memory_mb = other.memory_mb;
+        }
+        if self.pids.is_none() {
+            self.pids = other.pids;
+        }
+        if self.cpu_pct.is_none() {
+            self.cpu_pct = other.cpu_pct;
+        }
+        if self.fsize_mb.is_none() {
+            self.fsize_mb = other.fsize_mb;
+        }
+        if self.cow_size_mb.is_none() {
+            self.cow_size_mb = other.cow_size_mb;
+        }
+        if self.isolated_tmp_mb.is_none() {
+            self.isolated_tmp_mb = other.isolated_tmp_mb;
+        }
+        if self.timeout_ms.is_none() {
+            self.timeout_ms = other.timeout_ms;
+        }
+        if self.rootfs.is_none() {
+            self.rootfs = other.rootfs.clone();
+        }
+        if self.max_egress_bps.is_none() {
+            self.max_egress_bps = other.max_egress_bps;
+        }
+        if self.max_ingress_bps.is_none() {
+            self.max_ingress_bps = other.max_ingress_bps;
+        }
 
         fn union_sorted<T: Ord + Clone>(dst: &mut Vec<T>, src: &[T]) {
             dst.extend(src.iter().cloned());
@@ -361,8 +549,12 @@ impl SandboxProfile {
         union_sorted(&mut self.ro, &other.ro);
         union_sorted(&mut self.ro_data, &other.ro_data);
         union_sorted(&mut self.ephemeral_cow, &other.ephemeral_cow);
+        union_sorted(&mut self.bind, &other.bind);
+        union_sorted(&mut self.mask, &other.mask);
         union_sorted(&mut self.allow_domains, &other.allow_domains);
         union_sorted(&mut self.allow_cidrs, &other.allow_cidrs);
+        union_sorted(&mut self.inject_headers, &other.inject_headers);
+        union_sorted(&mut self.port_forwards, &other.port_forwards);
 
         // Paths promoted to `rw` do not need to be duplicated in `ro` / `ro_data`;
         // paths in `ro` do not need to be duplicated in `ro_data`.
@@ -385,6 +577,8 @@ impl SandboxProfile {
     pub fn apply_to(&self, mut builder: SandboxBuilder) -> SandboxBuilder {
         builder = builder
             .namespaces(self.namespaces)
+            .isolate_time(self.isolate_time)
+            .gpu_passthrough(self.gpu)
             .landlock(self.landlock)
             .seccomp(self.seccomp)
             .allow_network(self.allow_network);
@@ -414,6 +608,15 @@ impl SandboxProfile {
         if let Some(c) = self.cpu_pct {
             builder = builder.cpu_quota_percent(c);
         }
+        if let Some(f) = self.fsize_mb {
+            builder = builder.rlimit_fsize_mb(f);
+        }
+        if let Some(cs) = self.cow_size_mb {
+            builder = builder.cow_tmpfs_size_mb(cs);
+        }
+        if let Some(it) = self.isolated_tmp_mb {
+            builder = builder.isolated_tmp_mb(it);
+        }
         if let Some(t) = self.timeout_ms {
             builder = builder.timeout(Duration::from_millis(t));
         }
@@ -429,11 +632,88 @@ impl SandboxProfile {
         for p in &self.ephemeral_cow {
             builder = builder.ephemeral_cow(p);
         }
+        for spec in &self.bind {
+            if let Ok(bm) = parse_bind_spec(spec) {
+                builder = builder.bind_mount(bm.src, bm.dst, bm.read_only);
+            }
+        }
+        for p in &self.mask {
+            builder = builder.mask(p);
+        }
         if let Some(ref root) = self.rootfs {
             builder = builder.rootfs(root);
         }
         builder
     }
+}
+
+/// Parse a `DOMAIN=HEADER_NAME:HOST_ENV_VAR` host-side credential injection specification.
+pub fn parse_inject_header_spec(spec: &str) -> Result<(String, String, String), SandboxError> {
+    let Some((domain, rhs)) = spec.split_once('=') else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "invalid inject_header spec '{spec}' (expected DOMAIN=HEADER:ENV_VAR)"
+        )));
+    };
+    let Some((header, env_var)) = rhs.split_once(':') else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "invalid inject_header spec '{spec}' (expected DOMAIN=HEADER:ENV_VAR)"
+        )));
+    };
+    let (domain, header, env_var) = (domain.trim(), header.trim(), env_var.trim());
+    if domain.is_empty() || header.is_empty() || env_var.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "inject_header spec '{spec}' has empty domain, header, or env_var"
+        )));
+    }
+    Ok((domain.to_string(), header.to_string(), env_var.to_string()))
+}
+
+/// Parse a `HOST_PORT:GUEST_PORT` inbound port-forward specification.
+pub fn parse_port_forward_spec(spec: &str) -> Result<(u16, u16), SandboxError> {
+    let Some((h_str, g_str)) = spec.trim().split_once(':') else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "invalid port_forward spec '{spec}' (expected HOST_PORT:GUEST_PORT)"
+        )));
+    };
+    let host_port: u16 = h_str.trim().parse().map_err(|_| {
+        SandboxError::InvalidPolicy(format!("invalid host port in port_forward '{spec}'"))
+    })?;
+    let guest_port: u16 = g_str.trim().parse().map_err(|_| {
+        SandboxError::InvalidPolicy(format!("invalid guest port in port_forward '{spec}'"))
+    })?;
+    if host_port == 0 || guest_port == 0 {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "port_forward spec '{spec}' cannot use port 0"
+        )));
+    }
+    Ok((host_port, guest_port))
+}
+
+/// Parse a `SRC:DST[:ro|rw]` bind mount specification into a [`BindMount`].
+/// Supports paths containing `:` when unambiguous (e.g. splitting trailing `:ro`/`:rw` first).
+pub fn parse_bind_spec(spec: &str) -> Result<BindMount, SandboxError> {
+    let (body, read_only) = if let Some(prefix) = spec.strip_suffix(":ro") {
+        (prefix, true)
+    } else if let Some(prefix) = spec.strip_suffix(":rw") {
+        (prefix, false)
+    } else {
+        (spec, false)
+    };
+    let (src, dst) = body.split_once(':').ok_or_else(|| {
+        SandboxError::InvalidPolicy(format!(
+            "invalid bind spec '{spec}' (expected SRC:DST or SRC:DST:ro|rw)"
+        ))
+    })?;
+    if src.is_empty() || dst.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "bind spec '{spec}' has empty source or destination path"
+        )));
+    }
+    Ok(BindMount {
+        src: PathBuf::from(src),
+        dst: PathBuf::from(dst),
+        read_only,
+    })
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -696,6 +976,8 @@ mod tests {
             memory_mb: Some(128),
             pids: Some(32),
             cpu_pct: Some(25),
+            fsize_mb: Some(16),
+            cow_size_mb: Some(64),
             timeout_ms: Some(3000),
             ro: vec![PathBuf::from("/etc/ssl")],
             rw: vec![PathBuf::from("/tmp/work")],
@@ -721,6 +1003,14 @@ mod tests {
     }
 
     #[test]
+    fn toml_profile_rejects_unsupported_schema_version() {
+        assert!(
+            SandboxProfile::from_toml("schema_version = 99\n[isolation]\nnamespaces = true\n")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn merge_profiles_unions_paths_and_syscalls() {
         let mut base = SandboxProfile {
             allow_network: false,
@@ -739,7 +1029,10 @@ mod tests {
 
         base.merge(&extra);
         assert!(base.allow_network);
-        assert_eq!(base.ro, vec![PathBuf::from("/etc/a"), PathBuf::from("/etc/b")]);
+        assert_eq!(
+            base.ro,
+            vec![PathBuf::from("/etc/a"), PathBuf::from("/etc/b")]
+        );
         assert_eq!(
             base.rw,
             vec![
@@ -789,5 +1082,23 @@ mod tests {
             }
             let _ = SandboxProfile::from_toml(&s);
         }
+    }
+
+    #[test]
+    fn gpu_passthrough_parses_and_roundtrips_toml() {
+        let toml = "[isolation]\ngpu = \"dri\"\n";
+        let prof = SandboxProfile::from_toml(toml).unwrap();
+        assert_eq!(prof.gpu, GpuPassthrough::Dri);
+        let serialized = prof.to_toml();
+        assert!(serialized.contains("gpu = \"dri\""));
+        let reparsed = SandboxProfile::from_toml(&serialized).unwrap();
+        assert_eq!(reparsed.gpu, GpuPassthrough::Dri);
+
+        let toml_nvidia = "[isolation]\ngpu = \"nvidia\"\n";
+        let mut p2 = SandboxProfile::from_toml(toml_nvidia).unwrap();
+        p2.merge(&prof);
+        assert_eq!(p2.gpu, GpuPassthrough::All);
+
+        assert!(SandboxProfile::from_toml("[isolation]\ngpu = \"bogus\"\n").is_err());
     }
 }

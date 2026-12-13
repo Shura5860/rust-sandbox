@@ -26,11 +26,7 @@ pub mod access_net {
 
     /// All network access flags supported by `abi` (0 for ABI < 4).
     pub const fn handled_for_abi(abi: u32) -> u64 {
-        if abi >= 4 {
-            BIND_TCP | CONNECT_TCP
-        } else {
-            0
-        }
+        if abi >= 4 { BIND_TCP | CONNECT_TCP } else { 0 }
     }
 }
 

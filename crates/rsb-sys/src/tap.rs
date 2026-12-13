@@ -6,7 +6,7 @@
 
 use crate::rustix::fs::{CWD, Mode, OFlags, openat};
 use crate::{RawErrno, syscall3};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 #[cfg(target_arch = "x86_64")]
@@ -20,6 +20,7 @@ const SYS_SOCKET: usize = 41;
 const SYS_SOCKET: usize = 198;
 
 const AF_INET: usize = 2;
+const AF_INET6: usize = 10;
 const SOCK_DGRAM: usize = 2;
 const SOCK_CLOEXEC: usize = 0o2000000;
 
@@ -28,6 +29,7 @@ const SIOCSIFFLAGS: usize = 0x8914;
 const SIOCSIFADDR: usize = 0x8916;
 const SIOCSIFNETMASK: usize = 0x891C;
 const SIOCADDRT: usize = 0x890B;
+const SIOCGIFINDEX: usize = 0x8933;
 
 const IFF_UP: u16 = 0x0001;
 const IFF_RUNNING: u16 = 0x0040;
@@ -170,6 +172,80 @@ pub fn configure_tap_ipv4_raw(
     rt.rt_gateway = SockAddrIn::from_ipv4(gateway);
     rt.rt_flags = RTF_UP | RTF_GATEWAY;
     ioctl_checked(sock.as_raw_fd(), SIOCADDRT, &mut rt)?;
+
+    Ok(())
+}
+
+#[repr(C)]
+struct IfReqIndex {
+    ifr_name: [u8; 16],
+    ifr_ifindex: i32,
+    _pad: [u8; 20],
+}
+
+#[repr(C)]
+struct In6IfReq {
+    ifr6_addr: [u8; 16],
+    ifr6_prefixlen: u32,
+    ifr6_ifindex: i32,
+}
+
+#[repr(C)]
+struct In6RtMsg {
+    rtmsg_dst: [u8; 16],
+    rtmsg_src: [u8; 16],
+    rtmsg_gateway: [u8; 16],
+    rtmsg_type: u32,
+    rtmsg_dst_len: u16,
+    rtmsg_src_len: u16,
+    rtmsg_metric: u32,
+    rtmsg_info: usize,
+    rtmsg_flags: u32,
+    rtmsg_ifindex: i32,
+}
+
+/// Configure IPv6 address and default route on a TAP interface (best-effort; zero heap allocation).
+pub fn configure_tap_ipv6_raw(
+    ifname: &[u8; 16],
+    ip: Ipv6Addr,
+    prefix_len: u32,
+    gateway: Ipv6Addr,
+) -> Result<(), RawErrno> {
+    let sock_ret = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    let sock_raw = RawErrno::from_raw_ret(sock_ret)? as RawFd;
+    let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+
+    let mut idx_req = IfReqIndex {
+        ifr_name: *ifname,
+        ifr_ifindex: 0,
+        _pad: [0u8; 20],
+    };
+    ioctl_checked(sock.as_raw_fd(), SIOCGIFINDEX, &mut idx_req)?;
+
+    // Best-effort disable IPv6 Duplicate Address Detection (`accept_dad = 0`) for tap0
+    // before adding the address so short-lived processes avoid ~1s `tentative` delays.
+    if let Ok(dad_fd) = openat(
+        CWD,
+        c"/proc/sys/net/ipv6/conf/tap0/accept_dad",
+        OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let _ = crate::rustix::io::write(&dad_fd, b"0\n");
+    }
+
+    let mut addr6_req = In6IfReq {
+        ifr6_addr: ip.octets(),
+        ifr6_prefixlen: prefix_len,
+        ifr6_ifindex: idx_req.ifr_ifindex,
+    };
+    ioctl_checked(sock.as_raw_fd(), SIOCSIFADDR, &mut addr6_req)?;
+
+    let mut rt6: In6RtMsg = unsafe { core::mem::zeroed() };
+    rt6.rtmsg_gateway = gateway.octets();
+    rt6.rtmsg_flags = (RTF_UP | RTF_GATEWAY) as u32;
+    rt6.rtmsg_metric = 1024;
+    rt6.rtmsg_ifindex = idx_req.ifr_ifindex;
+    ioctl_checked(sock.as_raw_fd(), SIOCADDRT, &mut rt6)?;
 
     Ok(())
 }

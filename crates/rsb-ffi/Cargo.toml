@@ -18,3 +18,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rsb-core.workspace = true
+rsb-net.workspace = true

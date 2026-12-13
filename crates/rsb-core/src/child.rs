@@ -7,26 +7,27 @@
 use crate::error::ChildStage;
 use crate::overlay::PreparedCowMount;
 use crate::prepared::PreparedSandbox;
-use rsb_sys::clone3::{CloneArgs, CloneResult, SIGCHLD, clone3};
+use rsb_sys::clone3::{CloneArgs, CloneResult, SIGCHLD, clone3, flags};
 use rsb_sys::landlock;
 use rsb_sys::rustix::fd::BorrowedFd;
-use rsb_sys::rustix::fs::{CWD, Mode, OFlags, openat};
+use rsb_sys::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
 use rsb_sys::rustix::io::{Errno, close, read, write};
 use rsb_sys::rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive,
-    mount_change, unmount,
+    mount_change, mount_remount, unmount,
 };
 use rsb_sys::rustix::process::{WaitOptions, chdir, getppid, setpgid, waitpid};
 use rsb_sys::rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use rsb_sys::seccomp::{
-    SockFprog, close_range_cloexec, drop_all_capabilities, install_seccomp_filter, rlimit,
-    set_no_new_privs, set_non_dumpable, set_pdeathsig, setrlimit_raw,
+    RESOLVE_NO_SYMLINKS, SockFprog, close_range_cloexec, drop_all_capabilities,
+    enable_core_scheduling, install_seccomp_filter, openat2_path, rlimit, set_no_new_privs,
+    set_non_dumpable, set_pdeathsig, setrlimit_raw, unshare_raw,
 };
-use rsb_sys::tap::{configure_tap_ipv4_raw, open_tap_raw};
+use rsb_sys::tap::{configure_tap_ipv4_raw, configure_tap_ipv6_raw, open_tap_raw};
 use rsb_sys::unotify::send_fd;
 use rsb_sys::{execve_raw, exit_group, syscall2};
 use std::ffi::CStr;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 
 #[cfg(target_arch = "x86_64")]
@@ -62,15 +63,17 @@ pub(crate) fn child_main(
     tap_sock: Option<RawFd>,
     resolv_tmp: Option<&CStr>,
 ) -> ! {
-    // 0a. Ensure child is killed with SIGKILL if host parent dies unexpectedly.
+    // 0a. Ensure child is killed with SIGKILL if host parent dies unexpectedly (unless detached).
     //     Close the classic fork/exit race by checking `getppid()` right after
     //     (skipped in CLONE_NEWPID where parent is outside our PID namespace -> ppid 0).
-    let _ = set_pdeathsig(9);
-    if !prepared.namespaces.enabled
-        && let Some(ppid) = getppid()
-        && ppid.as_raw_nonzero().get() != expected_parent_pid
-    {
-        exit_group(127);
+    if prepared.pdeathsig {
+        let _ = set_pdeathsig(9);
+        if !prepared.namespaces.enabled
+            && let Some(ppid) = getppid()
+            && ppid.as_raw_nonzero().get() != expected_parent_pid
+        {
+            exit_group(127);
+        }
     }
 
     // 0b. If running without a dedicated PID namespace, put child in its own
@@ -124,6 +127,24 @@ pub(crate) fn child_main(
         // 3b. Mount ephemeral Copy-on-Write OverlayFS layers BEFORE Landlock
         //     so Landlock binds to the overlay mount and host directories stay untouched.
         for cow in cow_mounts {
+            if let Some(ref tmpfs_opts) = cow.tmpfs_opts_cstr {
+                if let Err(e) = mount(
+                    c"tmpfs",
+                    cow.slot_cstr.as_c_str(),
+                    c"tmpfs",
+                    MountFlags::NOSUID | MountFlags::NODEV,
+                    tmpfs_opts.as_c_str(),
+                ) {
+                    fail_child(err_tx, ChildStage::MountOverlay, e.raw_os_error());
+                }
+                let mode = Mode::from_raw_mode(0o700);
+                if let Err(e) = rsb_sys::rustix::fs::mkdirat(CWD, cow.upper_cstr.as_c_str(), mode) {
+                    fail_child(err_tx, ChildStage::MountOverlay, e.raw_os_error());
+                }
+                if let Err(e) = rsb_sys::rustix::fs::mkdirat(CWD, cow.work_cstr.as_c_str(), mode) {
+                    fail_child(err_tx, ChildStage::MountOverlay, e.raw_os_error());
+                }
+            }
             if let Err(e) = mount(
                 c"overlay",
                 cow.target_cstr.as_c_str(),
@@ -152,10 +173,17 @@ pub(crate) fn child_main(
             ) {
                 fail_child(err_tx, ChildStage::TapSetup, e.0);
             }
+            let _ = configure_tap_ipv6_raw(
+                &ifname,
+                Ipv6Addr::new(0xfd00, 0x7273, 0x6200, 0, 0, 0, 0, 2),
+                64,
+                Ipv6Addr::new(0xfd00, 0x7273, 0x6200, 0, 0, 0, 0, 1),
+            );
             if prepared.rootfs.is_none()
                 && let Some(resolv_src) = resolv_tmp
+                && let Err(e) = mount_bind(resolv_src, c"/etc/resolv.conf")
             {
-                let _ = mount_bind(resolv_src, c"/etc/resolv.conf");
+                fail_child(err_tx, ChildStage::MountResolv, e.raw_os_error());
             }
             if let Err(e) = send_fd(sock_fd, tap_fd.as_raw_fd()) {
                 fail_child(err_tx, ChildStage::TapSetup, e.0);
@@ -166,7 +194,7 @@ pub(crate) fn child_main(
 
         // 3d. Mount fresh `/proc` inside `CLONE_NEWPID` and mask sensitive `/proc` kernel
         //     interfaces. When `rootfs` is set, also bind-mount `resolv_tmp` into the
-        //     rootfs BEFORE `pivot_root` detaches the host filesystem.
+        //     rootfs and apply custom bind/isolated-tmp/mask mounts BEFORE `pivot_root`.
         if let Some(ref rootfs) = prepared.rootfs {
             if let Err(e) = mount_bind_recursive(rootfs.as_c_str(), rootfs.as_c_str()) {
                 fail_child(err_tx, ChildStage::PivotRoot, e.raw_os_error());
@@ -174,27 +202,29 @@ pub(crate) fn child_main(
             if let Err(e) = chdir(rootfs.as_c_str()) {
                 fail_child(err_tx, ChildStage::PivotRoot, e.raw_os_error());
             }
-            if let Some(resolv_src) = resolv_tmp {
-                let _ = mount_bind(resolv_src, c"./etc/resolv.conf");
+            if let Some(resolv_src) = resolv_tmp
+                && let Err(e) = mount_bind(resolv_src, c"./etc/resolv.conf")
+            {
+                fail_child(err_tx, ChildStage::MountResolv, e.raw_os_error());
             }
-            setup_minimal_dev();
-            let _ = mount(
+            if let Err(e) = setup_minimal_dev(&prepared.gpu_devices) {
+                fail_child(err_tx, ChildStage::SetupDev, e.raw_os_error());
+            }
+            if let Err(e) = mount(
                 c"proc",
                 c"./proc",
                 c"proc",
                 MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
                 c"",
-            );
+            ) {
+                fail_child(err_tx, ChildStage::MountProc, e.raw_os_error());
+            }
             mask_proc_entries(true);
+            apply_mount_graph(prepared, true, err_tx);
 
             let dot = c".";
-            let ret = unsafe {
-                syscall2(
-                    SYS_PIVOT_ROOT,
-                    dot.as_ptr() as usize,
-                    dot.as_ptr() as usize,
-                )
-            };
+            let ret =
+                unsafe { syscall2(SYS_PIVOT_ROOT, dot.as_ptr() as usize, dot.as_ptr() as usize) };
             if let Err(e) = rsb_sys::RawErrno::from_raw_ret(ret) {
                 fail_child(err_tx, ChildStage::PivotRoot, e.0);
             }
@@ -207,14 +237,17 @@ pub(crate) fn child_main(
         } else {
             // Default mode (host rootfs): mount a fresh procfs for our PID namespace
             // and mask sensitive `/proc` subpaths so host PIDs and kernel knobs are hidden.
-            let _ = mount(
+            if let Err(e) = mount(
                 c"proc",
                 c"/proc",
                 c"proc",
                 MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
                 c"",
-            );
+            ) {
+                fail_child(err_tx, ChildStage::MountProc, e.raw_os_error());
+            }
             mask_proc_entries(false);
+            apply_mount_graph(prepared, false, err_tx);
         }
 
         // 4. Set isolated UTS hostname if configured.
@@ -225,6 +258,14 @@ pub(crate) fn child_main(
                 fail_child(err_tx, ChildStage::SetHostname, e.0);
             }
         }
+
+        // 4a. Optionally create a new Time Namespace (`CLONE_NEWTIME`) while still holding
+        //     user-namespace `CAP_SYS_ADMIN`; PID 2 forked in step 8 enters `time_ns_for_children`.
+        if prepared.namespaces.isolate_time
+            && let Err(e) = unshare_raw(flags::CLONE_NEWTIME)
+        {
+            fail_child(err_tx, ChildStage::UnshareTime, e.0);
+        }
     }
 
     // 4b. Unconditionally drop all capabilities (ambient, bounding, effective/permitted/inheritable)
@@ -233,12 +274,26 @@ pub(crate) fn child_main(
         fail_child(err_tx, ChildStage::NoNewPrivs, e.0);
     }
 
-    // 4c. Apply `setrlimit` + `PR_SET_DUMPABLE=0` defense-in-depth safety net:
+    // 4c. Apply `setrlimit` + `PR_SET_DUMPABLE=0` + best-effort `PR_SCHED_CORE` safety net:
     //     disable core dumps, block same-UID ptrace attach during setup, and cap open FDs.
-    let _ = set_non_dumpable();
-    let _ = setrlimit_raw(rlimit::RLIMIT_CORE, 0, 0);
+    if let Err(e) = set_non_dumpable() {
+        fail_child(err_tx, ChildStage::ResourceLimit, e.0);
+    }
+    if prepared.core_scheduling {
+        let _ = enable_core_scheduling();
+    }
+    if let Err(e) = setrlimit_raw(rlimit::RLIMIT_CORE, 0, 0) {
+        fail_child(err_tx, ChildStage::ResourceLimit, e.0);
+    }
     let nofile = prepared.limits.rlimit_nofile.unwrap_or(256);
-    let _ = setrlimit_raw(rlimit::RLIMIT_NOFILE, nofile, nofile);
+    if let Err(e) = setrlimit_raw(rlimit::RLIMIT_NOFILE, nofile, nofile) {
+        fail_child(err_tx, ChildStage::ResourceLimit, e.0);
+    }
+    if let Some(fsize) = prepared.limits.rlimit_fsize_bytes
+        && let Err(e) = setrlimit_raw(rlimit::RLIMIT_FSIZE, fsize, fsize)
+    {
+        fail_child(err_tx, ChildStage::ResourceLimit, e.0);
+    }
 
     // 5. Prevent privilege escalation (required for unprivileged Landlock & Seccomp).
     if let Err(e) = set_no_new_privs() {
@@ -258,14 +313,33 @@ pub(crate) fn child_main(
         };
 
         for rule in &prepared.landlock_rules {
-            let path_fd = match openat(
-                CWD,
-                rule.path.as_c_str(),
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(e) => fail_child(err_tx, ChildStage::LandlockOpen, e.raw_os_error()),
+            let path_fd = if rule.no_symlinks {
+                match openat2_path(-100, rule.path.as_c_str(), RESOLVE_NO_SYMLINKS) {
+                    Ok(fd) => fd,
+                    Err(rsb_sys::RawErrno(38)) => match openat(
+                        CWD,
+                        rule.path.as_c_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(fd) => fd,
+                        Err(e) if rule.optional && e == Errno::NOENT => continue,
+                        Err(e) => fail_child(err_tx, ChildStage::LandlockOpen, e.raw_os_error()),
+                    },
+                    Err(rsb_sys::RawErrno(2)) if rule.optional => continue,
+                    Err(e) => fail_child(err_tx, ChildStage::LandlockOpen, e.0),
+                }
+            } else {
+                match openat(
+                    CWD,
+                    rule.path.as_c_str(),
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) if rule.optional && e == Errno::NOENT => continue,
+                    Err(e) => fail_child(err_tx, ChildStage::LandlockOpen, e.raw_os_error()),
+                }
             };
 
             if let Err(e) =
@@ -288,8 +362,7 @@ pub(crate) fn child_main(
     }
 
     // 8. If running inside our own PID namespace, act as a lightweight PID 1
-    //    mini-init (subreaper): fork PID 2 to install Seccomp + execve, while
-    //    PID 1 reaps all orphaned zombie grandchildren and propagates PID 2's exit status.
+    //    mini-init (subreaper): fork PID 2 to install Seccomp + execve, while PID 1 reaps zombies.
     if prepared.namespaces.enabled {
         let mut init_fork = CloneArgs {
             flags: 0,
@@ -318,7 +391,12 @@ pub(crate) fn child_main(
         }
     }
 
-    // 8b. Install pre-compiled Seccomp-BPF filter immediately before `execve`.
+    // 8b. Atomically mark ALL file descriptors >= 3 as O_CLOEXEC via `close_range(2)`
+    //     BEFORE installing strict Seccomp filters so `SYS_close_range` is never killed
+    //     or denied (while keeping `err_tx` open until `execve` succeeds).
+    let _ = close_range_cloexec(3, u32::MAX);
+
+    // 8c. Install pre-compiled Seccomp-BPF filter immediately before `execve`.
     if !prepared.seccomp_bpf.is_empty() {
         let prog = SockFprog {
             len: prepared.seccomp_bpf.len() as u16,
@@ -328,11 +406,6 @@ pub(crate) fn child_main(
             fail_child(err_tx, ChildStage::SeccompInstall, e.0);
         }
     }
-
-    // 8c. Atomically mark ALL file descriptors >= 3 as O_CLOEXEC via `close_range(2)`
-    //     so no leaked host FDs can ever survive `execve` (while keeping `err_tx` open
-    //     until `execve` succeeds).
-    let _ = close_range_cloexec(3, u32::MAX);
 
     // 9. Replace process image with target binary. On success, the kernel
     //    auto-closes `err_tx` (O_CLOEXEC), signaling EOF to the parent.
@@ -408,21 +481,39 @@ fn mask_proc_entries(relative: bool) {
 }
 
 /// Mount a minimal `tmpfs` `/dev` inside a custom `rootfs` (before `pivot_root`)
-/// and bind-mount only safe virtual devices (`null`, `zero`, `full`, `random`, `urandom`, `tty`).
-fn setup_minimal_dev() {
+/// and bind-mount only safe virtual devices (`null`, `zero`, `full`, `random`, `urandom`, `tty`),
+/// plus any explicitly allowed GPU accelerator device nodes.
+fn setup_minimal_dev(gpu_devices: &[crate::prepared::PreparedGpuDevice]) -> Result<(), Errno> {
     let dev_flags = MountFlags::NOSUID | MountFlags::NOEXEC;
-    if mount(c"tmpfs", c"./dev", c"tmpfs", dev_flags, c"size=65536,mode=0755").is_err() {
-        return;
-    }
-    const DEVICES: &[(&core::ffi::CStr, &core::ffi::CStr)] = &[
+    mount(
+        c"tmpfs",
+        c"./dev",
+        c"tmpfs",
+        dev_flags,
+        c"size=65536,mode=0755",
+    )?;
+    const REQUIRED_DEVICES: &[(&core::ffi::CStr, &core::ffi::CStr)] = &[
         (c"/dev/null", c"./dev/null"),
         (c"/dev/zero", c"./dev/zero"),
-        (c"/dev/full", c"./dev/full"),
         (c"/dev/random", c"./dev/random"),
         (c"/dev/urandom", c"./dev/urandom"),
-        (c"/dev/tty", c"./dev/tty"),
     ];
-    for &(src, dst) in DEVICES {
+    for &(src, dst) in REQUIRED_DEVICES {
+        let fd = openat(
+            CWD,
+            dst,
+            OFlags::CREATE | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )?;
+        drop(fd);
+        if let Err(e) = mount_bind(src, dst) {
+            let _ = rsb_sys::rustix::fs::unlinkat(CWD, dst, rsb_sys::rustix::fs::AtFlags::empty());
+            return Err(e);
+        }
+    }
+    const OPTIONAL_DEVICES: &[(&core::ffi::CStr, &core::ffi::CStr)] =
+        &[(c"/dev/full", c"./dev/full"), (c"/dev/tty", c"./dev/tty")];
+    for &(src, dst) in OPTIONAL_DEVICES {
         if let Ok(fd) = openat(
             CWD,
             dst,
@@ -431,12 +522,109 @@ fn setup_minimal_dev() {
         ) {
             drop(fd);
             if mount_bind(src, dst).is_err() {
+                let _ =
+                    rsb_sys::rustix::fs::unlinkat(CWD, dst, rsb_sys::rustix::fs::AtFlags::empty());
+            }
+        }
+    }
+    if gpu_devices
+        .iter()
+        .any(|d| d.rootfs_dst.as_bytes().starts_with(b"./dev/dri/"))
+    {
+        let _ = mkdirat(CWD, c"./dev/dri", Mode::from_raw_mode(0o755));
+    }
+    for dev in gpu_devices {
+        if let Ok(fd) = openat(
+            CWD,
+            dev.rootfs_dst.as_c_str(),
+            OFlags::CREATE | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        ) {
+            drop(fd);
+            if mount_bind(dev.src.as_c_str(), dev.rootfs_dst.as_c_str()).is_err() {
                 let _ = rsb_sys::rustix::fs::unlinkat(
                     CWD,
-                    dst,
+                    dev.rootfs_dst.as_c_str(),
                     rsb_sys::rustix::fs::AtFlags::empty(),
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Apply custom bind mounts, isolated size-capped `/tmp`, and sensitive-path masks
+/// inside the child's mount namespace BEFORE Landlock opens any path descriptors.
+fn apply_mount_graph(prepared: &PreparedSandbox, in_rootfs: bool, err_tx: RawFd) {
+    for bm in &prepared.bind_mounts {
+        if bm.is_dir {
+            let _ = mkdirat(CWD, bm.dst.as_c_str(), Mode::from_raw_mode(0o755));
+        }
+        if let Err(e) = mount_bind(bm.src.as_c_str(), bm.dst.as_c_str()) {
+            fail_child(err_tx, ChildStage::MountBind, e.raw_os_error());
+        }
+        if bm.read_only {
+            let mut remount_flags = MountFlags::BIND | MountFlags::RDONLY;
+            if let Ok(svfs) = rsb_sys::rustix::fs::statvfs(bm.dst.as_c_str()) {
+                use rsb_sys::rustix::fs::StatVfsMountFlags;
+                if svfs.f_flag.contains(StatVfsMountFlags::NOSUID) {
+                    remount_flags |= MountFlags::NOSUID;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::NODEV) {
+                    remount_flags |= MountFlags::NODEV;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::NOEXEC) {
+                    remount_flags |= MountFlags::NOEXEC;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::NOATIME) {
+                    remount_flags |= MountFlags::NOATIME;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::NODIRATIME) {
+                    remount_flags |= MountFlags::NODIRATIME;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::RELATIME) {
+                    remount_flags |= MountFlags::RELATIME;
+                }
+                if svfs.f_flag.contains(StatVfsMountFlags::SYNCHRONOUS) {
+                    remount_flags |= MountFlags::SYNCHRONOUS;
+                }
+            }
+            if let Err(e) = mount_remount(bm.dst.as_c_str(), remount_flags, c"") {
+                fail_child(err_tx, ChildStage::MountBind, e.raw_os_error());
+            }
+        }
+    }
+
+    if let Some(ref opts) = prepared.isolated_tmp_opts {
+        let tmp_target = if in_rootfs { c"./tmp" } else { c"/tmp" };
+        if in_rootfs {
+            let _ = mkdirat(CWD, tmp_target, Mode::from_raw_mode(0o1777));
+        }
+        if let Err(e) = mount(
+            c"tmpfs",
+            tmp_target,
+            c"tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            opts.as_c_str(),
+        ) {
+            fail_child(err_tx, ChildStage::MountTmp, e.raw_os_error());
+        }
+    }
+
+    let ro_tmpfs = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV;
+    for mm in &prepared.mask_mounts {
+        if mm.is_dir {
+            if let Err(e) = mount(
+                c"tmpfs",
+                mm.path.as_c_str(),
+                c"tmpfs",
+                ro_tmpfs,
+                c"size=0,mode=0555",
+            ) {
+                fail_child(err_tx, ChildStage::MountMask, e.raw_os_error());
+            }
+        } else if let Err(e) = mount_bind(c"/dev/null", mm.path.as_c_str()) {
+            fail_child(err_tx, ChildStage::MountMask, e.raw_os_error());
         }
     }
 }

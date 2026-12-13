@@ -38,7 +38,8 @@ After `clone3(2)` in a multithreaded host process, heap allocation (`malloc`/Rus
 ## 3. Kernel Compatibility & Fallback Decisions
 
 - **`clone3` -> `clone(2)` fallback**: When an outer container seccomp filter returns `ENOSYS` for `clone3`, `rsb_sys::clone3` transparently falls back to legacy `clone(2)` whenever only low-32-bit flags and standard `exit_signal` are used.
-- **`CLONE_INTO_CGROUP` fallback**: Atomic cgroup placement via `CLONE_INTO_CGROUP` falls back to `cgroup.procs` on `ENOSYS`, `EINVAL`, `EACCES`, or `EOPNOTSUPP`. Under Cgroups v2's *no internal processes* rule, `CgroupGuard::create` verifies that at least one requested quota file (`memory.max`, `pids.max`, `cpu.max`) was actually written before reporting `cgroup_v2 = true`.
+- **`CLONE_INTO_CGROUP` fallback**: Atomic cgroup placement via `CLONE_INTO_CGROUP` falls back to `cgroup.procs` on `ENOSYS`, `EINVAL`, `EACCES`, or `EOPNOTSUPP`. If any requested quota file cannot be applied in non-strict mode, the ephemeral cgroup is discarded and quotas are reported inactive; this avoids reporting partial quota enforcement as active.
+- **Timeout cleanup**: A timed execution without PID namespaces requires a writable delegated Cgroups v2 cgroup with `cgroup.kill`; it fails before spawning if the kernel or host delegation cannot provide that cleanup boundary. At completion or timeout, the cgroup is killed and observed empty before cleanup.
 - **Landlock ABI masking**: Queries `LANDLOCK_CREATE_RULESET_VERSION` at runtime and masks `handled_access_fs` and per-rule flags to the host kernel's supported ABI (v1–v11+), stripping directory-only access bits from non-directory FDs to avoid `EINVAL`.
 - **Seccomp-BPF choices**:
   - Verifies `AUDIT_ARCH` and rejects `x32` ABI syscalls on `x86_64`.
@@ -59,12 +60,16 @@ After `clone3(2)` in a multithreaded host process, heap allocation (`malloc`/Rus
 
 ## 5. Pre-Warmed Worker Pools (`ZygotePool`)
 
-- **Python Zygote**: Duplicates control-channel FDs off `0`/`1` and redirects FD `0` and `1` to `/dev/null` before preloading modules. Each request uses Linux CoW `fork()`; the worker closes `proto_in`/`proto_out`, inherits Landlock + Seccomp-BPF from the kernel, and runs in its own process group (`setpgid` from both parent and child). Timeouts send `SIGKILL` to both the process group and direct PID and enforce a host-side `poll` deadline.
-- **Node.js Zygote**: Does not rely on `node:vm` for isolation. Each request spawns a separate OS `node` child process (`stdio: ['ignore', 'pipe', 'pipe']`) that inherits Landlock + Seccomp-BPF and cannot access Zygote memory or control FDs.
+- **Per-request containment**: Each worker is created behind a gate and cannot execute user code until the host creates a dedicated Cgroups v2 leaf and attaches the worker. If delegated `cgroup.kill` cleanup is unavailable, the host rejects the request before opening the gate. The host resolves the worker's PID in its own PID namespace before attachment; process-group membership is not treated as the containment boundary. After each request, the host kills the entire cgroup and verifies `populated 0` before returning.
+- **Python Zygote**: Duplicates control-channel FDs off `0`/`1` and redirects FD `0` and `1` to `/dev/null` before preloading modules. Each request uses Linux CoW `fork()`; the worker closes `proto_in`/`proto_out`, inherits Landlock + Seccomp-BPF from the kernel, and waits on the gate before running code.
+- **Node.js Zygote**: Does not rely on `node:vm` for isolation. Each request spawns a separate OS `node` child which waits on stdin until host attachment is acknowledged; only then is the source sent to it.
 
 ## 6. Known Boundaries & Limitations
 
 - **Shared kernel**: Like all Linux container/namespace sandboxes, `rsb` shares the host Linux kernel rather than using hardware virtualization (KVM).
 - **Proxy mode (`--no-ns --allow-domain`)**: When namespaces are disabled, `EgressProxy` operates via `HTTP_PROXY`/`HTTPS_PROXY` environment variables and cannot prevent a process from opening direct sockets. Kernel-enforced egress filtering requires `--transparent-tap` (enabled automatically with `--allow-domain`/`--allow-cidr` when namespaces are active).
+- **Optional enforcement layers**: Unprivileged user namespaces, Landlock, and delegated Cgroups v2 are host-dependent. Namespace requests fail instead of silently degrading; unavailable Landlock means path rules cannot be enforced. Cgroup quotas are skipped as a whole in non-strict mode and surfaced via `cgroup_active`. Zygote requests always require request-scoped cgroup cleanup and fail before user code starts when it is unavailable.
+- **FFI effective state**: Direct execution JSON reports `namespaces_active`, `landlock_abi` (`null` when inactive), `seccomp_active`, `seccomp_bpf_insns`, and `cgroup_active`; successful Zygote results also report `worker_cgroup_contained: true`. Callers must check these values rather than infer enforcement from requested options.
+- **Fuzz targets**: The repository contains `cargo-fuzz` targets, but CI currently runs deterministic parser regression tests rather than continuous libFuzzer jobs.
 - **`seccomp_unotify` `Continue`**: Returning `UnotifyDecision::Continue` after inspecting pointer arguments in child memory is subject to TOCTOU races if the target process is multithreaded. Use `Errno` or `ReturnValue` for security-critical pointer checks.
 - **Platform support**: Linux `x86_64` is primary; `aarch64` syscall and compilation layers are maintained in CI, while `rsb learn` is currently `x86_64`-only.

@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 rsb-core = { path = "../crates/rsb-core" }
-rsb-net = { path = "../crates/rsb-net", default-features = false }
+rsb-net = { path = "../crates/rsb-net" }
 
 [[bin]]
 name = "toml_profile"
@@ -29,6 +29,13 @@ doc = false
 [[bin]]
 name = "dns_query"
 path = "fuzz_targets/dns_query.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "slirp_frame"
+path = "fuzz_targets/slirp_frame.rs"
 test = false
 bench = false
 doc = false

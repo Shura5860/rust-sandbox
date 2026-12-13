@@ -2,6 +2,14 @@
 
 All notable changes to `rust-sandbox` (`rsb`) are documented in this file.
 
+## [0.3.0] - 2026-12-13
+
+### Added
+- **CLI & Developer Ergonomics:** `rsb doctor` diagnostic command with copy-pasteable host fixes and live self-test (`--no-ns` fallback), layered/grouped `--help` across all subcommands, actionable `format_error_hint` messages, `packaging/install.sh` SHA256-verified one-line installer, restructured English `README.md` and dedicated `README.tr.md`.
+- **Runtimes, Sessions & Isolation:** Persistent `rsb session` `snapshot` / `restore` / `fork`, `rsb daemon` / `daemon-exec` `AF_UNIX` worker pool, `rsb oci` lifecycle (`create`/`start`/`state`/`pause`/`resume`/`kill`/`delete`/`run`), Cgroups v2 `freeze`/`thaw`, `pidfd` async exit monitoring (`rsb-sys::pidfd`), optional `--backend kvm` (`firecracker`/`cloud-hypervisor`), `--gpu` passthrough (`dri`/`nvidia`/`all`), `--bind`, `--mask`, `--isolated-tmp-mb`, `--fsize-mb`, `--cow-size-mb`, and `rsb supervise` live HITL `seccomp_unotify`.
+- **Network (`rsb-net`):** IPv6 TCP/DNS filtering and SSRF blocking in `SlirpBridge`, inbound `--port-forward`, `--inject-header` credential injection, token-bucket `--max-ingress-bps`/`--max-egress-bps`, DNS tunneling rate/label limits, structured network security events, and `slirp_frame` fuzz target.
+- **Security, Docs & Packaging:** Hardened 38 audit findings across `rsb-sys`/`rsb-core`/`rsb-net`/`rsb-ffi`/`rsb-cli`, expanded `escape_suite.rs` to 16 adversarial tests (80 workspace tests + 1 doctest), added `docs/` guides, `.github/workflows/security-audit.yml`, and `packaging/` (`aur`, `linux`, `npm`, `go`, `install.sh`).
+
 ## [0.2.0] - 2026-11-24
 
 ### Added

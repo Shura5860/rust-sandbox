@@ -16,7 +16,7 @@ use rsb_sys::rustix::process::{
     Pid, Signal, WaitOptions, WaitStatus, getegid, geteuid, getpid, kill_process,
     kill_process_group, waitpid,
 };
-use rsb_sys::unotify::{recv_fd, unix_socketpair};
+use rsb_sys::unotify::{enable_passcred, recv_fd, unix_socketpair};
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -110,35 +110,102 @@ impl SpawnedSandbox {
         self.child_pid
     }
 
+    /// Open a Linux `pidfd` referencing this running sandbox process.
+    pub fn pidfd(&self) -> Result<rsb_sys::pidfd::PidFd, SandboxError> {
+        rsb_sys::pidfd::PidFd::open(self.child_pid, true).map_err(|errno| SandboxError::Syscall {
+            stage: "pidfd_open",
+            errno,
+        })
+    }
+
+    /// Detach ownership of the running child process (without killing it on `Drop`)
+    /// and return its host PID. Used by detached OCI container lifecycles.
+    pub fn detach(mut self) -> i32 {
+        self.reaped = true;
+        self.stdin = None;
+        self.stdout = None;
+        self.stderr = None;
+        if let Some(cg) = self._cgroup.take() {
+            std::mem::forget(cg);
+        }
+        if let Some(cow) = self._cow.take() {
+            std::mem::forget(cow);
+        }
+        self.child_pid
+    }
+
     /// Terminate the sandboxed process (and its process group) and reap it.
-    pub fn kill_and_wait(&mut self) {
+    pub fn kill_and_wait(&mut self) -> Result<(), SandboxError> {
         if !self.reaped {
             self.stdin = None;
             kill_sandbox_child(self.child_pid, self.in_pid_ns);
             reap_child(self.child_pid);
             self.reaped = true;
+            if !self.in_pid_ns
+                && let Some(cgroup) = self._cgroup.as_ref()
+            {
+                cgroup
+                    .kill_all_and_wait()
+                    .map_err(|e| SandboxError::Syscall {
+                        stage: "cgroup.kill",
+                        errno: RawErrno(e.raw_os_error().unwrap_or(5)),
+                    })?;
+            }
         }
+        Ok(())
     }
 }
 
 impl Drop for SpawnedSandbox {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        let _ = self.kill_and_wait();
     }
+}
+
+#[derive(Clone, Copy)]
+enum PipedStdioMode {
+    Pipes,
+    UnixSock,
+    DevNull,
 }
 
 impl PreparedSandbox {
     /// Spawn the sandboxed process in the background with piped `stdin`, `stdout`, and `stderr`.
     /// Used by `ZygotePool` and long-lived interactive sandboxed workers.
     pub fn spawn_piped(&self) -> Result<SpawnedSandbox, SandboxError> {
+        let (child, _) = self.spawn_piped_inner(PipedStdioMode::Pipes)?;
+        Ok(child)
+    }
+
+    /// Spawn the sandboxed process detached with stdio wired to `/dev/null` (so it neither
+    /// inherits terminal FDs nor receives `SIGPIPE` after `detach()`).
+    pub(crate) fn spawn_detached(&self) -> Result<(i32, Option<PathBuf>), SandboxError> {
+        let (child, _) = self.spawn_piped_inner(PipedStdioMode::DevNull)?;
+        let cgroup_path = child._cgroup.as_ref().map(|c| c.path().to_path_buf());
+        let pid = child.detach();
+        Ok((pid, cgroup_path))
+    }
+
+    /// Spawn the sandboxed process in the background with an `AF_UNIX` `SOCK_STREAM`
+    /// socketpair (with `SO_PASSCRED` enabled on the host side) wired to child FD 0 & 1,
+    /// plus a separate `stderr` pipe.
+    pub(crate) fn spawn_piped_unix(&self) -> Result<(SpawnedSandbox, OwnedFd), SandboxError> {
+        let (child, host_sock) = self.spawn_piped_inner(PipedStdioMode::UnixSock)?;
+        Ok((child, host_sock.expect("unix socketpair host fd")))
+    }
+
+    fn spawn_piped_inner(
+        &self,
+        stdio_mode: PipedStdioMode,
+    ) -> Result<(SpawnedSandbox, Option<OwnedFd>), SandboxError> {
         let t_start = Instant::now();
 
-        let cgroup = CgroupGuard::create(&self.limits)?;
-        let cgroup_active = cgroup.is_some();
-        let sync_needed = self.namespaces.enabled || cgroup_active;
+        let require_process_cleanup = !self.namespaces.enabled && self.limits.timeout.is_some();
+        let cgroup = CgroupGuard::create_for_sandbox(&self.limits, require_process_cleanup)?;
+        let sync_needed = self.namespaces.enabled || cgroup.is_some();
 
         let cow_session = if self.namespaces.enabled {
-            CowSession::create(&self.ephemeral_cow)?
+            CowSession::create(&self.ephemeral_cow, self.cow_tmpfs_size_bytes)?
         } else {
             None
         };
@@ -147,26 +214,78 @@ impl PreparedSandbox {
             .map(|s| s.mounts.as_slice())
             .unwrap_or(&[]);
 
-        let (sync_rx, sync_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(sync)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
-        let (err_rx, err_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(err)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
-        let (in_rx, in_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(stdin)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
-        let (out_rx, out_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(stdout)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
-        let (se_rx, se_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(stderr)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
+        let (sync_rx, sync_tx) =
+            pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                stage: "pipe2(sync)",
+                errno: RawErrno(e.raw_os_error()),
+            })?;
+        let (err_rx, err_tx) =
+            pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                stage: "pipe2(err)",
+                errno: RawErrno(e.raw_os_error()),
+            })?;
+        let (mut host_sock, mut child_sock) = (None, None);
+        let (mut in_rx, mut in_tx, mut out_rx, mut out_tx, mut se_rx, mut se_tx) =
+            (None, None, None, None, None, None);
+        let mut devnull_fd: Option<OwnedFd> = None;
+        match stdio_mode {
+            PipedStdioMode::UnixSock => {
+                let (host, child) = unix_socketpair().map_err(|errno| SandboxError::Syscall {
+                    stage: "socketpair(zygote)",
+                    errno,
+                })?;
+                enable_passcred(host.as_raw_fd()).map_err(|errno| SandboxError::Syscall {
+                    stage: "setsockopt(SO_PASSCRED)",
+                    errno,
+                })?;
+                let (sr, st) =
+                    pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                        stage: "pipe2(stderr)",
+                        errno: RawErrno(e.raw_os_error()),
+                    })?;
+                host_sock = Some(host);
+                child_sock = Some(child);
+                se_rx = Some(sr);
+                se_tx = Some(st);
+            }
+            PipedStdioMode::Pipes => {
+                let (ir, it) =
+                    pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                        stage: "pipe2(stdin)",
+                        errno: RawErrno(e.raw_os_error()),
+                    })?;
+                let (or, ot) =
+                    pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                        stage: "pipe2(stdout)",
+                        errno: RawErrno(e.raw_os_error()),
+                    })?;
+                let (sr, st) =
+                    pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                        stage: "pipe2(stderr)",
+                        errno: RawErrno(e.raw_os_error()),
+                    })?;
+                in_rx = Some(ir);
+                in_tx = Some(it);
+                out_rx = Some(or);
+                out_tx = Some(ot);
+                se_rx = Some(sr);
+                se_tx = Some(st);
+            }
+            PipedStdioMode::DevNull => {
+                use rsb_sys::rustix::fs::{CWD, Mode, OFlags, openat};
+                let dn = openat(
+                    CWD,
+                    c"/dev/null",
+                    OFlags::RDWR | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| SandboxError::Syscall {
+                    stage: "open(/dev/null)",
+                    errno: RawErrno(e.raw_os_error()),
+                })?;
+                devnull_fd = Some(dn);
+            }
+        }
 
         let mut clone_flags = 0u64;
         if self.namespaces.enabled {
@@ -196,11 +315,25 @@ impl PreparedSandbox {
         let parent_pid = getpid().as_raw_nonzero().get();
         let sync_rx_raw = sync_rx.as_raw_fd();
         let err_tx_raw = err_tx.as_raw_fd();
-        let stdio_raw = (
-            Some(in_rx.as_raw_fd()),
-            Some(out_tx.as_raw_fd()),
-            Some(se_tx.as_raw_fd()),
-        );
+        let stdio_raw = match stdio_mode {
+            PipedStdioMode::UnixSock => {
+                let cs = child_sock.as_ref().expect("child sock");
+                (
+                    Some(cs.as_raw_fd()),
+                    Some(cs.as_raw_fd()),
+                    se_tx.as_ref().map(|f| f.as_raw_fd()),
+                )
+            }
+            PipedStdioMode::Pipes => (
+                in_rx.as_ref().map(|f| f.as_raw_fd()),
+                out_tx.as_ref().map(|f| f.as_raw_fd()),
+                se_tx.as_ref().map(|f| f.as_raw_fd()),
+            ),
+            PipedStdioMode::DevNull => {
+                let dn = devnull_fd.as_ref().expect("devnull fd").as_raw_fd();
+                (Some(dn), Some(dn), Some(dn))
+            }
+        };
 
         let clone_res = match unsafe { clone3(&mut clone_args) } {
             Err(RawErrno(38 | 22 | 13 | 95)) if used_clone_into_cgroup => {
@@ -217,9 +350,10 @@ impl PreparedSandbox {
             Ok(CloneResult::Child) => {
                 drop(sync_tx);
                 drop(err_rx);
-                drop(in_tx);
-                drop(out_rx);
-                drop(se_rx);
+                drop(host_sock.take());
+                drop(in_tx.take());
+                drop(out_rx.take());
+                drop(se_rx.take());
                 child_main(
                     self,
                     cow_mounts,
@@ -243,18 +377,18 @@ impl PreparedSandbox {
 
         drop(sync_rx);
         drop(err_tx);
-        drop(in_rx);
-        drop(out_tx);
-        drop(se_tx);
+        drop(child_sock.take());
+        drop(devnull_fd.take());
+        drop(in_rx.take());
+        drop(out_tx.take());
+        drop(se_tx.take());
 
         if sync_needed {
             let setup_res: Result<(), SandboxError> = (|| {
                 if self.namespaces.enabled {
                     write_userns_maps(child_pid)?;
                 }
-                if !used_clone_into_cgroup
-                    && let Some(ref cg) = cgroup
-                {
+                if !used_clone_into_cgroup && let Some(ref cg) = cgroup {
                     cg.attach_pid(child_pid)?;
                 }
                 Ok(())
@@ -315,17 +449,20 @@ impl PreparedSandbox {
         }
 
         let setup_time = t_start.elapsed();
-        Ok(SpawnedSandbox {
-            child_pid,
-            in_pid_ns: self.namespaces.enabled,
-            stdin: Some(in_tx),
-            stdout: Some(out_rx),
-            stderr: Some(se_rx),
-            setup_time,
-            _cgroup: cgroup,
-            _cow: cow_session,
-            reaped: false,
-        })
+        Ok((
+            SpawnedSandbox {
+                child_pid,
+                in_pid_ns: self.namespaces.enabled,
+                stdin: in_tx,
+                stdout: out_rx,
+                stderr: se_rx,
+                setup_time,
+                _cgroup: cgroup,
+                _cow: cow_session,
+                reaped: false,
+            },
+            host_sock,
+        ))
     }
 
     /// Spawn the prepared sandbox (inheriting stdio), wait for completion, and return status.
@@ -376,13 +513,14 @@ impl PreparedSandbox {
         let t_start = Instant::now();
 
         // Prepare ephemeral Cgroups v2 leaf directory in parent (if limits configured)
-        let cgroup = CgroupGuard::create(&self.limits)?;
-        let cgroup_active = cgroup.is_some();
-        let sync_needed = self.namespaces.enabled || cgroup_active;
+        let require_process_cleanup = !self.namespaces.enabled && self.limits.timeout.is_some();
+        let cgroup = CgroupGuard::create_for_sandbox(&self.limits, require_process_cleanup)?;
+        let cgroup_active = cgroup.as_ref().is_some_and(CgroupGuard::quotas_active);
+        let sync_needed = self.namespaces.enabled || cgroup.is_some();
 
         // Prepare ephemeral OverlayFS CoW staging dirs (active when mount namespace is enabled)
         let cow_session = if self.namespaces.enabled {
-            CowSession::create(&self.ephemeral_cow)?
+            CowSession::create(&self.ephemeral_cow, self.cow_tmpfs_size_bytes)?
         } else {
             None
         };
@@ -392,16 +530,18 @@ impl PreparedSandbox {
             .unwrap_or(&[]);
 
         // Sync pipe: parent -> child (signals UID/GID map + cgroup attachment completion)
-        let (sync_rx, sync_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(sync)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
+        let (sync_rx, sync_tx) =
+            pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                stage: "pipe2(sync)",
+                errno: RawErrno(e.raw_os_error()),
+            })?;
 
         // Error pipe: child -> parent (EOF on successful execve, 8 bytes on error)
-        let (err_rx, err_tx) = pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
-            stage: "pipe2(err)",
-            errno: RawErrno(e.raw_os_error()),
-        })?;
+        let (err_rx, err_tx) =
+            pipe_with(PipeFlags::CLOEXEC).map_err(|e| SandboxError::Syscall {
+                stage: "pipe2(err)",
+                errno: RawErrno(e.raw_os_error()),
+            })?;
 
         // Optional stdout/stderr capture pipes (read ends non-blocking for poll loop)
         let capture_pipes = if capture_limit.is_some() {
@@ -468,7 +608,12 @@ impl PreparedSandbox {
                 f.write_all(b"nameserver 10.0.2.2\n")?;
             }
             let resolv_cstr = CString::new(resolv_path.as_os_str().as_bytes()).ok();
-            Some((parent_sock, child_sock, TempFileGuard(resolv_path), resolv_cstr))
+            Some((
+                parent_sock,
+                child_sock,
+                TempFileGuard(resolv_path),
+                resolv_cstr,
+            ))
         } else {
             None
         };
@@ -491,7 +636,9 @@ impl PreparedSandbox {
         let sync_rx_raw = sync_rx.as_raw_fd();
         let err_tx_raw = err_tx.as_raw_fd();
         let stdio_raw = match capture_pipes.as_ref() {
-            Some((_, out_tx, _, se_tx)) => (None, Some(out_tx.as_raw_fd()), Some(se_tx.as_raw_fd())),
+            Some((_, out_tx, _, se_tx)) => {
+                (None, Some(out_tx.as_raw_fd()), Some(se_tx.as_raw_fd()))
+            }
             None => (None, None, None),
         };
 
@@ -511,9 +658,7 @@ impl PreparedSandbox {
         drop(cgroup_fd);
 
         let tap_child_raw = tap_setup.as_ref().map(|(_, c, _, _)| c.as_raw_fd());
-        let resolv_cstr_ref = tap_setup
-            .as_ref()
-            .and_then(|(_, _, _, cs)| cs.as_deref());
+        let resolv_cstr_ref = tap_setup.as_ref().and_then(|(_, _, _, cs)| cs.as_deref());
 
         let child_pid = match clone_res {
             Ok(CloneResult::Child) => {
@@ -572,9 +717,7 @@ impl PreparedSandbox {
                 if self.namespaces.enabled {
                     write_userns_maps(child_pid)?;
                 }
-                if !used_clone_into_cgroup
-                    && let Some(ref cg) = cgroup
-                {
+                if !used_clone_into_cgroup && let Some(ref cg) = cgroup {
                     cg.attach_pid(child_pid)?;
                 }
                 Ok(())
@@ -601,30 +744,29 @@ impl PreparedSandbox {
         // If transparent TAP networking is active, receive `tap_fd` via SCM_RIGHTS
         // and attach the caller's live `SlirpBridge` before the child completes `execve`.
         let mut _tap_guard: Option<Box<dyn Send>> = None;
-        let _resolv_guard: Option<TempFileGuard> = if let Some((parent_sock, child_sock, rguard, _)) =
-            tap_setup
-        {
-            drop(child_sock);
-            if let Some(cb) = on_tap {
-                match recv_fd(parent_sock.as_raw_fd()) {
-                    Ok(tap_fd) => match cb(tap_fd) {
-                        Ok(guard) => _tap_guard = Some(guard),
-                        Err(e) => {
-                            kill_sandbox_child(child_pid, self.namespaces.enabled);
-                            reap_child(child_pid);
-                            return Err(e);
+        let _resolv_guard: Option<TempFileGuard> =
+            if let Some((parent_sock, child_sock, rguard, _)) = tap_setup {
+                drop(child_sock);
+                if let Some(cb) = on_tap {
+                    match recv_fd(parent_sock.as_raw_fd()) {
+                        Ok(tap_fd) => match cb(tap_fd) {
+                            Ok(guard) => _tap_guard = Some(guard),
+                            Err(e) => {
+                                kill_sandbox_child(child_pid, self.namespaces.enabled);
+                                reap_child(child_pid);
+                                return Err(e);
+                            }
+                        },
+                        Err(_) => {
+                            // Child likely failed at TapSetup and wrote to `err_rx`; let `err_rx` report exact stage!
                         }
-                    },
-                    Err(_) => {
-                        // Child likely failed at TapSetup and wrote to `err_rx`; let `err_rx` report exact stage!
                     }
                 }
-            }
-            drop(parent_sock);
-            Some(rguard)
-        } else {
-            None
-        };
+                drop(parent_sock);
+                Some(rguard)
+            } else {
+                None
+            };
 
         // Wait for either an 8-byte error packet or EOF (indicating successful execve).
         let mut err_buf = [0u8; 8];
@@ -683,6 +825,14 @@ impl PreparedSandbox {
             wait_with_timeout(child_pid, self.namespaces.enabled, deadline)?
         };
 
+        if require_process_cleanup && let Some(cgroup) = cgroup.as_ref() {
+            cgroup
+                .kill_all_and_wait()
+                .map_err(|e| SandboxError::Syscall {
+                    stage: "cgroup.kill",
+                    errno: RawErrno(e.raw_os_error().unwrap_or(5)),
+                })?;
+        }
         let total_time = t_start.elapsed();
         let memory_peak_bytes = cgroup.as_ref().and_then(|cg| cg.read_memory_peak());
         drop(_tap_guard);
@@ -907,8 +1057,14 @@ fn write_userns_maps(child_pid: i32) -> Result<(), SandboxError> {
     let egid = getegid().as_raw();
 
     std::fs::write(format!("/proc/{child_pid}/setgroups"), b"deny\n")?;
-    std::fs::write(format!("/proc/{child_pid}/uid_map"), format!("0 {euid} 1\n"))?;
-    std::fs::write(format!("/proc/{child_pid}/gid_map"), format!("0 {egid} 1\n"))?;
+    std::fs::write(
+        format!("/proc/{child_pid}/uid_map"),
+        format!("0 {euid} 1\n"),
+    )?;
+    std::fs::write(
+        format!("/proc/{child_pid}/gid_map"),
+        format!("0 {egid} 1\n"),
+    )?;
     Ok(())
 }
 

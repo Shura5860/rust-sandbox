@@ -67,45 +67,69 @@ mod trace_nr {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_nr(r: &ptrace::UserRegs) -> u32 { r.orig_rax as u32 }
+fn reg_nr(r: &ptrace::UserRegs) -> u32 {
+    r.orig_rax as u32
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_nr(r: &ptrace::UserRegs) -> u32 { r.regs[8] as u32 }
+fn reg_nr(r: &ptrace::UserRegs) -> u32 {
+    r.regs[8] as u32
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_arg0(r: &ptrace::UserRegs) -> u64 { r.rdi }
+fn reg_arg0(r: &ptrace::UserRegs) -> u64 {
+    r.rdi
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_arg0(r: &ptrace::UserRegs) -> u64 { r.regs[0] }
+fn reg_arg0(r: &ptrace::UserRegs) -> u64 {
+    r.regs[0]
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_arg1(r: &ptrace::UserRegs) -> u64 { r.rsi }
+fn reg_arg1(r: &ptrace::UserRegs) -> u64 {
+    r.rsi
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_arg1(r: &ptrace::UserRegs) -> u64 { r.regs[1] }
+fn reg_arg1(r: &ptrace::UserRegs) -> u64 {
+    r.regs[1]
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_arg2(r: &ptrace::UserRegs) -> u64 { r.rdx }
+fn reg_arg2(r: &ptrace::UserRegs) -> u64 {
+    r.rdx
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_arg2(r: &ptrace::UserRegs) -> u64 { r.regs[2] }
+fn reg_arg2(r: &ptrace::UserRegs) -> u64 {
+    r.regs[2]
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_arg3(r: &ptrace::UserRegs) -> u64 { r.r10 }
+fn reg_arg3(r: &ptrace::UserRegs) -> u64 {
+    r.r10
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_arg3(r: &ptrace::UserRegs) -> u64 { r.regs[3] }
+fn reg_arg3(r: &ptrace::UserRegs) -> u64 {
+    r.regs[3]
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn reg_ret(r: &ptrace::UserRegs) -> i64 { r.rax as i64 }
+fn reg_ret(r: &ptrace::UserRegs) -> i64 {
+    r.rax as i64
+}
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn reg_ret(r: &ptrace::UserRegs) -> i64 { r.regs[0] as i64 }
+fn reg_ret(r: &ptrace::UserRegs) -> i64 {
+    r.regs[0] as i64
+}
 
 #[derive(Default)]
 struct PendingSyscall {
@@ -361,7 +385,10 @@ where
                             if !pending.read.is_empty() {
                                 pending_exec.insert(tid, pending.read);
                             }
-                        } else if !pending.read.is_empty() || !pending.write.is_empty() || pending.net {
+                        } else if !pending.read.is_empty()
+                            || !pending.write.is_empty()
+                            || pending.net
+                        {
                             pending_map.insert(tid, pending);
                         }
                     }
@@ -445,12 +472,7 @@ where
     })
 }
 
-fn inspect_syscall_entry(
-    tid: i32,
-    nr: u32,
-    regs: &ptrace::UserRegs,
-    pending: &mut PendingSyscall,
-) {
+fn inspect_syscall_entry(tid: i32, nr: u32, regs: &ptrace::UserRegs, pending: &mut PendingSyscall) {
     let a0 = reg_arg0(regs);
     let a1 = reg_arg1(regs);
     let a2 = reg_arg2(regs);
@@ -616,8 +638,7 @@ fn synthesize_profile(
     const NO_PROMOTE_DIRS: &[&str] = &["/", "/etc", "/var", "/dev", "/run", "/home"];
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let is_broad_dir = |dir: &Path| -> bool {
-        NO_PROMOTE_DIRS.iter().any(|&d| dir == Path::new(d))
-            || home_dir.as_deref() == Some(dir)
+        NO_PROMOTE_DIRS.iter().any(|&d| dir == Path::new(d)) || home_dir.as_deref() == Some(dir)
     };
     let coalesce_target = |p: &Path| -> PathBuf {
         if p.is_dir() {
@@ -692,5 +713,7 @@ fn is_ignored_or_system_path(p: &Path) -> bool {
         "/etc/group",
     ];
     let s = p.to_string_lossy();
-    PREFIXES.iter().any(|pre| s == *pre || s.starts_with(&format!("{pre}/")) || s.starts_with("/etc/ld.so"))
+    PREFIXES
+        .iter()
+        .any(|pre| s == *pre || s.starts_with(&format!("{pre}/")) || s.starts_with("/etc/ld.so"))
 }

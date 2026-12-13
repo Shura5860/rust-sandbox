@@ -105,9 +105,8 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
         // 0x01 = ClientHello
         return None;
     }
-    let hs_len = ((payload[1] as usize) << 16)
-        | ((payload[2] as usize) << 8)
-        | (payload[3] as usize);
+    let hs_len =
+        ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | (payload[3] as usize);
     // Reject truncated ClientHello messages so a trailing ECH (0xfe0d) or duplicate
     // SNI extension cannot be hidden past a record boundary.
     let body = payload.get(4..4 + hs_len)?;
@@ -178,7 +177,8 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
             let mut lpos = 2;
             while lpos + 3 <= list_end {
                 let name_type = ext_data[lpos];
-                let name_len = u16::from_be_bytes([ext_data[lpos + 1], ext_data[lpos + 2]]) as usize;
+                let name_len =
+                    u16::from_be_bytes([ext_data[lpos + 1], ext_data[lpos + 2]]) as usize;
                 lpos += 3;
                 if lpos + name_len > list_end {
                     return None;
@@ -189,7 +189,10 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
                         return None;
                     }
                     let s = core::str::from_utf8(&ext_data[lpos..lpos + name_len]).ok()?;
-                    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+                    if !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                    {
                         return None;
                     }
                     found_sni = Some(s.to_ascii_lowercase());
@@ -226,12 +229,12 @@ pub(crate) mod tests {
 
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
-        body.extend_from_slice(&[0xAA; 32]);   // random
-        body.push(0);                          // session_id len = 0
+        body.extend_from_slice(&[0xAA; 32]); // random
+        body.push(0); // session_id len = 0
         body.extend_from_slice(&2u16.to_be_bytes());
         body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
         body.push(1);
-        body.push(0);                          // null compression
+        body.push(0); // null compression
         body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
         body.extend_from_slice(&sni_ext);
 

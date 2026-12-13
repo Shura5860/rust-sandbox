@@ -1,0 +1,16 @@
+{
+  "name": "@shura5860/rsb-sandbox",
+  "version": "0.3.0",
+  "description": "Node.js wrapper for rust-sandbox (Linux namespaces, Landlock, Seccomp-BPF, TAP egress filtering)",
+  "main": "index.js",
+  "license": "MIT OR Apache-2.0",
+  "os": ["linux"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Shura5860/rust-sandbox"
+  },
+  "keywords": ["sandbox", "linux", "landlock", "seccomp", "ai-agents"],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

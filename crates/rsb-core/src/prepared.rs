@@ -11,7 +11,7 @@
 
 use crate::cgroup::ResourceLimits;
 use crate::error::SandboxError;
-use crate::policy::{AccessMode, NamespaceConfig, SandboxPolicy};
+use crate::policy::{AccessMode, GpuPassthrough, NamespaceConfig, SandboxPolicy};
 use rsb_sys::landlock::{self, access_fs, access_net, scope};
 use rsb_sys::seccomp::SockFilter;
 use std::collections::BTreeMap;
@@ -24,6 +24,31 @@ use std::path::{Path, PathBuf};
 pub(crate) struct PreparedLandlockRule {
     pub path: CString,
     pub allowed_access: u64,
+    pub no_symlinks: bool,
+    pub optional: bool,
+}
+
+/// A pre-compiled custom bind mount (`--bind src:dst[:ro|rw]`).
+#[derive(Debug)]
+pub(crate) struct PreparedBindMount {
+    pub src: CString,
+    pub dst: CString,
+    pub read_only: bool,
+    pub is_dir: bool,
+}
+
+/// A pre-compiled masked path (`--mask path`).
+#[derive(Debug)]
+pub(crate) struct PreparedMaskMount {
+    pub path: CString,
+    pub is_dir: bool,
+}
+
+/// A pre-compiled GPU/accelerator device node (`--gpu dri|nvidia|all`).
+#[derive(Debug)]
+pub(crate) struct PreparedGpuDevice {
+    pub src: CString,
+    pub rootfs_dst: CString,
 }
 
 /// Pre-compiled, reusable sandbox blueprint.
@@ -48,6 +73,13 @@ pub struct PreparedSandbox {
     pub(crate) landlock_scoped: u64,
     pub(crate) landlock_rules: Vec<PreparedLandlockRule>,
     pub(crate) ephemeral_cow: Vec<PathBuf>,
+    pub(crate) cow_tmpfs_size_bytes: Option<u64>,
+    pub(crate) bind_mounts: Vec<PreparedBindMount>,
+    pub(crate) mask_mounts: Vec<PreparedMaskMount>,
+    pub(crate) gpu_devices: Vec<PreparedGpuDevice>,
+    pub(crate) isolated_tmp_opts: Option<CString>,
+    pub(crate) core_scheduling: bool,
+    pub(crate) pdeathsig: bool,
     pub(crate) seccomp_bpf: Vec<SockFilter>,
     pub(crate) limits: ResourceLimits,
 }
@@ -71,9 +103,120 @@ impl PreparedSandbox {
                 "rootfs (--rootfs) requires namespaces(true) for pivot_root".into(),
             ));
         }
+        if !policy.bind_mounts.is_empty() && !policy.namespaces.enabled {
+            return Err(SandboxError::InvalidPolicy(
+                "bind_mounts (--bind) requires namespaces(true)".into(),
+            ));
+        }
+        if !policy.mask_paths.is_empty() && !policy.namespaces.enabled {
+            return Err(SandboxError::InvalidPolicy(
+                "mask_paths (--mask) requires namespaces(true)".into(),
+            ));
+        }
+        if policy.isolated_tmp_bytes.is_some() && !policy.namespaces.enabled {
+            return Err(SandboxError::InvalidPolicy(
+                "isolated_tmp (--isolated-tmp-mb) requires namespaces(true)".into(),
+            ));
+        }
+        if policy.namespaces.isolate_time && !policy.namespaces.enabled {
+            return Err(SandboxError::InvalidPolicy(
+                "isolate_time (CLONE_NEWTIME) requires namespaces(true)".into(),
+            ));
+        }
 
-        let resolved_program =
-            resolve_executable(&policy.program, policy.rootfs.as_deref())?;
+        let mut bind_mounts = Vec::with_capacity(policy.bind_mounts.len());
+        let mut bind_dst_meta: Vec<(PathBuf, bool, bool)> =
+            Vec::with_capacity(policy.bind_mounts.len());
+        for bm in &policy.bind_mounts {
+            let src_abs = if bm.src.is_absolute() {
+                bm.src.clone()
+            } else {
+                std::env::current_dir()?.join(&bm.src)
+            };
+            let src_meta = std::fs::metadata(&src_abs).map_err(|e| {
+                SandboxError::InvalidPolicy(format!(
+                    "cannot stat bind mount source '{}': {e}",
+                    bm.src.display()
+                ))
+            })?;
+            let is_dir = src_meta.is_dir();
+            let dst_check_path = if let Some(ref root) = policy.rootfs {
+                if bm
+                    .dst
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "bind destination '{}' cannot contain '..' when rootfs is set",
+                        bm.dst.display()
+                    )));
+                }
+                let rel = bm.dst.strip_prefix("/").unwrap_or(&bm.dst);
+                root.join(rel)
+            } else {
+                bm.dst.clone()
+            };
+            let dst_mount = if policy.rootfs.is_some() {
+                let rel = bm.dst.strip_prefix("/").unwrap_or(&bm.dst);
+                Path::new(".").join(rel)
+            } else {
+                bm.dst.clone()
+            };
+            bind_dst_meta.push((
+                bm.dst.clone(),
+                is_dir,
+                path_chain_has_no_symlinks(&dst_check_path),
+            ));
+            bind_mounts.push(PreparedBindMount {
+                src: os_to_cstring(src_abs.as_os_str())?,
+                dst: os_to_cstring(dst_mount.as_os_str())?,
+                read_only: bm.read_only,
+                is_dir,
+            });
+        }
+
+        let mut mask_mounts = Vec::with_capacity(policy.mask_paths.len());
+        for mp in &policy.mask_paths {
+            let (host_check, mount_target) = if let Some(ref root) = policy.rootfs {
+                if mp
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "mask path '{}' cannot contain '..' when rootfs is set",
+                        mp.display()
+                    )));
+                }
+                let rel = mp.strip_prefix("/").unwrap_or(mp);
+                (root.join(rel), Path::new(".").join(rel))
+            } else {
+                (mp.clone(), mp.clone())
+            };
+            let meta = std::fs::metadata(&host_check)
+                .or_else(|_| std::fs::symlink_metadata(&host_check))
+                .map_err(|e| {
+                    SandboxError::InvalidPolicy(format!(
+                        "cannot stat mask path '{}': {e}",
+                        mp.display()
+                    ))
+                })?;
+            mask_mounts.push(PreparedMaskMount {
+                path: os_to_cstring(mount_target.as_os_str())?,
+                is_dir: meta.is_dir(),
+            });
+        }
+
+        let isolated_tmp_opts = match policy.isolated_tmp_bytes {
+            Some(bytes) => {
+                let sz = bytes.max(4096);
+                Some(CString::new(format!("size={sz},mode=1777")).map_err(|_| {
+                    SandboxError::InvalidPolicy("invalid isolated_tmp tmpfs options".into())
+                })?)
+            }
+            None => None,
+        };
+
+        let resolved_program = resolve_executable(&policy.program, policy.rootfs.as_deref())?;
         let program_cstr = os_to_cstring(resolved_program.as_os_str())?;
 
         // Build argv: [program, arg1, arg2, ..., NULL]
@@ -112,7 +255,9 @@ impl PreparedSandbox {
             bytes.push(b'=');
             bytes.extend_from_slice(v.as_bytes());
             let cstr = CString::new(bytes).map_err(|_| {
-                SandboxError::InvalidPolicy("environment variable contains interior NUL byte".into())
+                SandboxError::InvalidPolicy(
+                    "environment variable contains interior NUL byte".into(),
+                )
             })?;
             envp_storage.push(cstr);
         }
@@ -136,21 +281,37 @@ impl PreparedSandbox {
             _ => None,
         };
 
+        let gpu_paths = discover_gpu_devices(policy.gpu_passthrough);
+        let mut gpu_devices = Vec::with_capacity(gpu_paths.len());
+        for dev_path in &gpu_paths {
+            let rel = dev_path.strip_prefix("/").unwrap_or(dev_path);
+            let rootfs_dst = Path::new(".").join(rel);
+            gpu_devices.push(PreparedGpuDevice {
+                src: os_to_cstring(dev_path.as_os_str())?,
+                rootfs_dst: os_to_cstring(rootfs_dst.as_os_str())?,
+            });
+        }
+
         // Compile Landlock ruleset metadata & per-path access masks in parent
-        let (landlock_abi, landlock_handled_fs, landlock_handled_net, landlock_scoped, landlock_rules) =
-            if policy.landlock_enabled {
-                let abi = landlock::abi_version().map_err(SandboxError::LandlockUnsupported)?;
-                let handled = access_fs::handled_for_abi(abi);
-                // ABI v4+: also block TCP bind/connect in Landlock when network is disabled
-                // (defense-in-depth alongside Seccomp even in `--no-ns` mode).
-                let handled_net = if policy.seccomp.block_network_sockets {
-                    access_net::handled_for_abi(abi)
-                } else {
-                    0
-                };
-                // ABI v6+: scope abstract UNIX sockets and signals to this Landlock domain.
-                let scoped = scope::handled_for_abi(abi);
-                let file_mask = access_fs::file_only_mask(abi);
+        let (
+            landlock_abi,
+            landlock_handled_fs,
+            landlock_handled_net,
+            landlock_scoped,
+            landlock_rules,
+        ) = if policy.landlock_enabled {
+            let abi = landlock::abi_version().map_err(SandboxError::LandlockUnsupported)?;
+            let handled = access_fs::handled_for_abi(abi);
+            // ABI v4+: also block TCP bind/connect in Landlock when network is disabled
+            // (defense-in-depth alongside Seccomp even in `--no-ns` mode).
+            let handled_net = if policy.seccomp.block_network_sockets {
+                access_net::handled_for_abi(abi)
+            } else {
+                0
+            };
+            // ABI v6+: scope abstract UNIX sockets and signals to this Landlock domain.
+            let scoped = scope::handled_for_abi(abi);
+            let file_mask = access_fs::file_only_mask(abi);
 
             let mut rules = Vec::with_capacity(policy.fs_rules.len());
             for rule in &policy.fs_rules {
@@ -175,20 +336,27 @@ impl PreparedSandbox {
                     None => rule.path.clone(),
                 };
 
-                let meta = match std::fs::metadata(&host_check_path) {
-                    Ok(m) => m,
-                    Err(_) if policy.rootfs.is_some() => {
-                        match std::fs::symlink_metadata(&host_check_path) {
-                            Ok(m) => m,
-                            Err(_) => continue,
+                let (is_dir, no_symlinks) = if let Some((_, b_is_dir, b_no_sym)) =
+                    bind_dst_meta.iter().find(|(dst, _, _)| dst == &rule.path)
+                {
+                    (*b_is_dir, *b_no_sym)
+                } else {
+                    let meta = match std::fs::metadata(&host_check_path) {
+                        Ok(m) => m,
+                        Err(_) if policy.rootfs.is_some() => {
+                            match std::fs::symlink_metadata(&host_check_path) {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            }
                         }
-                    }
-                    Err(e) => {
-                        return Err(SandboxError::InvalidPolicy(format!(
-                            "cannot stat Landlock rule path '{}': {e}",
-                            rule.path.display()
-                        )));
-                    }
+                        Err(e) => {
+                            return Err(SandboxError::InvalidPolicy(format!(
+                                "cannot stat Landlock rule path '{}': {e}",
+                                rule.path.display()
+                            )));
+                        }
+                    };
+                    (meta.is_dir(), path_chain_has_no_symlinks(&host_check_path))
                 };
 
                 let mut allowed = match rule.access {
@@ -199,7 +367,7 @@ impl PreparedSandbox {
 
                 // Landlock returns EINVAL if directory-only access bits are attached
                 // to a non-directory file descriptor.
-                if !meta.is_dir() {
+                if !is_dir {
                     allowed &= file_mask;
                 }
 
@@ -210,6 +378,8 @@ impl PreparedSandbox {
                 rules.push(PreparedLandlockRule {
                     path: os_to_cstring(rule.path.as_os_str())?,
                     allowed_access: allowed,
+                    no_symlinks,
+                    optional: false,
                 });
             }
 
@@ -225,7 +395,10 @@ impl PreparedSandbox {
                     ("/dev/zero", access_fs::read_only_for_abi(abi) & file_mask),
                     ("/dev/full", access_fs::read_write_for_abi(abi) & file_mask),
                     ("/dev/random", access_fs::read_only_for_abi(abi) & file_mask),
-                    ("/dev/urandom", access_fs::read_only_for_abi(abi) & file_mask),
+                    (
+                        "/dev/urandom",
+                        access_fs::read_only_for_abi(abi) & file_mask,
+                    ),
                     ("/dev/tty", access_fs::read_write_for_abi(abi) & file_mask),
                 ];
                 for &(dev_path, access) in virtual_devs {
@@ -237,7 +410,30 @@ impl PreparedSandbox {
                         rules.push(PreparedLandlockRule {
                             path: cpath,
                             allowed_access: access,
+                            no_symlinks: path_chain_has_no_symlinks(Path::new(dev_path)),
+                            optional: false,
                         });
+                    }
+                }
+            }
+
+            // Grant Landlock device read/write/ioctl_dev access for requested GPU nodes.
+            if !gpu_paths.is_empty() {
+                let mut dev_access = access_fs::read_write_for_abi(abi) & file_mask;
+                if abi >= 5 {
+                    dev_access |= access_fs::IOCTL_DEV;
+                }
+                if dev_access != 0 {
+                    for dev_path in &gpu_paths {
+                        let cpath = os_to_cstring(dev_path.as_os_str())?;
+                        if !rules.iter().any(|r| r.path == cpath) {
+                            rules.push(PreparedLandlockRule {
+                                path: cpath,
+                                allowed_access: dev_access,
+                                no_symlinks: path_chain_has_no_symlinks(dev_path),
+                                optional: true,
+                            });
+                        }
                     }
                 }
             }
@@ -274,6 +470,13 @@ impl PreparedSandbox {
             landlock_scoped,
             landlock_rules,
             ephemeral_cow: policy.ephemeral_cow,
+            cow_tmpfs_size_bytes: policy.cow_tmpfs_size_bytes,
+            bind_mounts,
+            mask_mounts,
+            gpu_devices,
+            isolated_tmp_opts,
+            core_scheduling: policy.core_scheduling,
+            pdeathsig: policy.pdeathsig,
             seccomp_bpf,
             limits: policy.limits,
         })
@@ -290,9 +493,62 @@ impl PreparedSandbox {
     }
 }
 
+fn discover_gpu_devices(mode: GpuPassthrough) -> Vec<PathBuf> {
+    let mut devs = Vec::new();
+    if mode == GpuPassthrough::None {
+        return devs;
+    }
+    if matches!(mode, GpuPassthrough::Dri | GpuPassthrough::All) {
+        if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if (s.starts_with("renderD") || s.starts_with("card")) && !entry.path().is_dir() {
+                    devs.push(entry.path());
+                }
+            }
+        }
+        let kfd = Path::new("/dev/kfd");
+        if kfd.exists() && !kfd.is_dir() {
+            devs.push(kfd.to_path_buf());
+        }
+    }
+    if matches!(mode, GpuPassthrough::Nvidia | GpuPassthrough::All)
+        && let Ok(entries) = std::fs::read_dir("/dev")
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("nvidia") && !entry.path().is_dir() {
+                devs.push(entry.path());
+            }
+        }
+    }
+    devs.sort();
+    devs.dedup();
+    devs
+}
+
+fn path_chain_has_no_symlinks(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::RootDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn os_to_cstring(s: &OsStr) -> Result<CString, SandboxError> {
-    CString::new(s.as_bytes())
-        .map_err(|_| SandboxError::InvalidPolicy("path or argument contains interior NUL byte".into()))
+    CString::new(s.as_bytes()).map_err(|_| {
+        SandboxError::InvalidPolicy("path or argument contains interior NUL byte".into())
+    })
 }
 
 fn resolve_executable(program: &Path, rootfs: Option<&Path>) -> Result<PathBuf, SandboxError> {
@@ -308,8 +564,7 @@ fn resolve_executable(program: &Path, rootfs: Option<&Path>) -> Result<PathBuf, 
         for dir in ["usr/local/bin", "usr/bin", "bin"] {
             let candidate = root.join(dir).join(program);
             if candidate.is_file()
-                || std::fs::symlink_metadata(&candidate)
-                    .is_ok_and(|m| m.file_type().is_symlink())
+                || std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
             {
                 return Ok(PathBuf::from("/").join(dir).join(program));
             }

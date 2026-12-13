@@ -46,6 +46,12 @@ class RustSandboxFFI:
         path = Path(lib_path) if lib_path else _find_library()
         self._lib = ctypes.CDLL(str(path))
 
+        self._lib.rsb_abi_version.argtypes = []
+        self._lib.rsb_abi_version.restype = ctypes.c_uint32
+        abi = int(self._lib.rsb_abi_version())
+        if abi != 1:
+            raise RuntimeError(f"librsb_ffi.so ABI mismatch: expected 1, got {abi}")
+
         self._lib.rsb_version.argtypes = []
         self._lib.rsb_version.restype = ctypes.c_char_p
         self._lib.rsb_landlock_abi.argtypes = []
@@ -207,8 +213,25 @@ if __name__ == "__main__":
     res = rsb.exec(
         ["/bin/sh", "-c", "echo 'hello from Python ctypes -> librsb_ffi.so!'"],
         use_namespaces=False,
+        timeout_ms=0,
     )
+    assert res["ok"] is True, res
+    assert isinstance(res["namespaces_active"], bool), res
+    assert res["landlock_abi"] is None or isinstance(res["landlock_abi"], int), res
+    assert res["seccomp_active"] is True, res
+    assert isinstance(res["seccomp_bpf_insns"], int) and res["seccomp_bpf_insns"] > 0, res
+    assert isinstance(res["cgroup_active"], bool), res
+    assert "hello from Python ctypes" in res["stdout"], res
     print(json.dumps(res, indent=2))
     with rsb.start_python_zygote(use_namespaces=False) as zyg:
         zres = zyg.exec("import math; print('zygote 10! =', math.factorial(10))")
+        if zres["ok"]:
+            assert zres["namespaces_active"] is False, zres
+            assert zres["landlock_abi"] is None or isinstance(zres["landlock_abi"], int), zres
+            assert zres["seccomp_active"] is True, zres
+            assert zres["worker_cgroup_contained"] is True, zres
+            assert "zygote 10! = 3628800" in zres["stdout"], zres
+        else:
+            assert "cgroup" in zres.get("error", "").lower(), zres
+            print("request-scoped Zygote execution unavailable: delegated cgroup required")
         print(json.dumps(zres, indent=2))

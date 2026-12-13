@@ -20,6 +20,7 @@ use rsb_sys::unotify::{
     notif_send, recv_fd, send_fd, unix_socketpair,
 };
 use rsb_sys::{RawErrno, execve_raw, exit_group};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
@@ -126,15 +127,14 @@ where
                 len: prepared.seccomp_bpf.len() as u16,
                 filter: prepared.seccomp_bpf.as_ptr(),
             };
-            let listener_fd = match unsafe {
-                install_seccomp_filter(SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog)
-            } {
-                Ok(fd) => fd as RawFd,
-                Err(e) => {
-                    let _ = rsb_sys::rustix::io::write(&child_sock, &e.0.to_ne_bytes());
-                    exit_group(127);
-                }
-            };
+            let listener_fd =
+                match unsafe { install_seccomp_filter(SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog) } {
+                    Ok(fd) => fd as RawFd,
+                    Err(e) => {
+                        let _ = rsb_sys::rustix::io::write(&child_sock, &e.0.to_ne_bytes());
+                        exit_group(127);
+                    }
+                };
             if send_fd(child_sock_raw, listener_fd).is_err() {
                 exit_group(127);
             }
@@ -217,7 +217,14 @@ where
                                 flags: 0,
                             },
                         };
-                        let _ = notif_send(&listener_fd, &resp);
+                        if let Err(errno) = notif_send(&listener_fd, &resp)
+                            && errno != RawErrno(2)
+                        {
+                            return Err(SandboxError::Syscall {
+                                stage: "seccomp_unotify.send",
+                                errno,
+                            });
+                        }
                     }
                 }
                 Err(RawErrno(2)) => {} // ENOENT: tracee died before recv
@@ -243,4 +250,196 @@ where
         signal: exit_status.terminating_signal(),
         intercepted_count,
     })
+}
+
+/// Interactive Human-in-the-Loop (HITL) decision for a paused syscall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitlDecision {
+    AllowOnce,
+    AllowAlways,
+    DenyOnce(i32),
+    DenyAlways(i32),
+}
+
+/// Static or HITL-prompting action configured in [`LivePolicyEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivePolicyAction {
+    Allow,
+    Deny(i32),
+    Prompt,
+}
+
+/// Declarative rule mapping a syscall number to a [`LivePolicyAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LivePolicyRule {
+    pub syscall_nr: u32,
+    pub action: LivePolicyAction,
+}
+
+/// Recorded audit entry for an intercepted `seccomp_unotify` syscall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnotifyAuditEvent {
+    pub pid: u32,
+    pub syscall_nr: u32,
+    pub decision: UnotifyDecision,
+    pub cached: bool,
+}
+
+/// Aggregated report returned by [`run_with_live_policy`].
+#[derive(Debug, Clone)]
+pub struct HitlReport {
+    pub supervised: SupervisedReport,
+    pub allowed_count: u64,
+    pub denied_count: u64,
+    pub prompted_count: u64,
+    pub events: Vec<UnotifyAuditEvent>,
+}
+
+/// Stateful per-syscall live policy and Human-in-the-Loop (HITL) decision cache.
+#[derive(Debug, Default, Clone)]
+pub struct LivePolicyEngine {
+    rules: HashMap<u32, LivePolicyAction>,
+    cached: HashMap<u32, UnotifyDecision>,
+}
+
+impl LivePolicyEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn rule(mut self, syscall_nr: u32, action: LivePolicyAction) -> Self {
+        self.rules.insert(syscall_nr, action);
+        self
+    }
+
+    pub fn trapped_syscalls(&self) -> Vec<u32> {
+        let mut syscalls: Vec<u32> = self.rules.keys().copied().collect();
+        syscalls.sort_unstable();
+        syscalls
+    }
+
+    /// Evaluate an incoming syscall notification against cached HITL decisions and static rules.
+    /// Returns `(decision, was_prompted, was_cached)`.
+    pub fn evaluate<F>(
+        &mut self,
+        notif: &SeccompNotif,
+        hitl_prompt: &mut F,
+    ) -> (UnotifyDecision, bool, bool)
+    where
+        F: FnMut(&SeccompNotif) -> HitlDecision,
+    {
+        let nr = notif.data.nr as u32;
+        if let Some(&cached) = self.cached.get(&nr) {
+            return (cached, false, true);
+        }
+        match self
+            .rules
+            .get(&nr)
+            .copied()
+            .unwrap_or(LivePolicyAction::Prompt)
+        {
+            LivePolicyAction::Allow => (UnotifyDecision::Continue, false, false),
+            LivePolicyAction::Deny(errno) => (UnotifyDecision::Errno(errno), false, false),
+            LivePolicyAction::Prompt => {
+                let ans = hitl_prompt(notif);
+                let dec = match ans {
+                    HitlDecision::AllowOnce => UnotifyDecision::Continue,
+                    HitlDecision::AllowAlways => {
+                        self.cached.insert(nr, UnotifyDecision::Continue);
+                        UnotifyDecision::Continue
+                    }
+                    HitlDecision::DenyOnce(e) => UnotifyDecision::Errno(e),
+                    HitlDecision::DenyAlways(e) => {
+                        let d = UnotifyDecision::Errno(e);
+                        self.cached.insert(nr, d);
+                        d
+                    }
+                };
+                (dec, true, false)
+            }
+        }
+    }
+}
+
+/// Execute `program` under live [`LivePolicyEngine`] + HITL `seccomp_unotify` supervision.
+pub fn run_with_live_policy<I, S, F>(
+    program: impl Into<PathBuf>,
+    args: I,
+    engine: &mut LivePolicyEngine,
+    mut hitl_prompt: F,
+) -> Result<HitlReport, SandboxError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+    F: FnMut(&SeccompNotif) -> HitlDecision,
+{
+    let trapped = engine.trapped_syscalls();
+    let mut allowed_count = 0u64;
+    let mut denied_count = 0u64;
+    let mut prompted_count = 0u64;
+    let mut events = Vec::new();
+
+    let supervised = run_supervised(program, args, &trapped, |notif| {
+        let (decision, prompted, cached) = engine.evaluate(notif, &mut hitl_prompt);
+        if prompted {
+            prompted_count += 1;
+        }
+        match decision {
+            UnotifyDecision::Continue | UnotifyDecision::ReturnValue(_) => allowed_count += 1,
+            UnotifyDecision::Errno(_) => denied_count += 1,
+        }
+        events.push(UnotifyAuditEvent {
+            pid: notif.pid,
+            syscall_nr: notif.data.nr as u32,
+            decision,
+            cached,
+        });
+        decision
+    })?;
+
+    Ok(HitlReport {
+        supervised,
+        allowed_count,
+        denied_count,
+        prompted_count,
+        events,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_policy_engine_caches_allow_always_and_deny_always() {
+        let mut engine = LivePolicyEngine::new()
+            .rule(39, LivePolicyAction::Prompt)
+            .rule(100, LivePolicyAction::Prompt)
+            .rule(200, LivePolicyAction::Deny(1));
+
+        let mut notif = SeccompNotif::default();
+        notif.data.nr = 39;
+        let mut prompt_calls = 0usize;
+        let (d1, p1, c1) = engine.evaluate(&notif, &mut |_| {
+            prompt_calls += 1;
+            HitlDecision::AllowAlways
+        });
+        assert_eq!((d1, p1, c1), (UnotifyDecision::Continue, true, false));
+        let (d2, p2, c2) = engine.evaluate(&notif, &mut |_| {
+            prompt_calls += 1;
+            HitlDecision::DenyOnce(1)
+        });
+        assert_eq!((d2, p2, c2), (UnotifyDecision::Continue, false, true));
+        assert_eq!(prompt_calls, 1);
+
+        notif.data.nr = 100;
+        let (d3, p3, c3) = engine.evaluate(&notif, &mut |_| HitlDecision::DenyAlways(13));
+        assert_eq!((d3, p3, c3), (UnotifyDecision::Errno(13), true, false));
+        let (d4, p4, c4) = engine.evaluate(&notif, &mut |_| HitlDecision::AllowOnce);
+        assert_eq!((d4, p4, c4), (UnotifyDecision::Errno(13), false, true));
+
+        notif.data.nr = 200;
+        let (d5, p5, c5) = engine.evaluate(&notif, &mut |_| HitlDecision::AllowOnce);
+        assert_eq!((d5, p5, c5), (UnotifyDecision::Errno(1), false, false));
+    }
 }

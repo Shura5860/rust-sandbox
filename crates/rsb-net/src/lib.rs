@@ -19,8 +19,13 @@ pub mod slirp;
 pub mod sni;
 pub mod tap;
 
-pub use policy::{CidrRule, DomainRule, EgressDecision, EgressPolicy, is_private_or_metadata};
+pub use policy::{
+    CidrRule, CredentialRule, DomainRule, EgressDecision, EgressPolicy, inject_http_headers,
+    is_private_or_metadata,
+};
 pub use proxy::EgressProxy;
 #[cfg(feature = "smoltcp-bridge")]
-pub use slirp::{BridgeStats, GATEWAY_IP, GUEST_IP, SlirpBridge, SlirpHandle};
+pub use slirp::{
+    BridgeStats, GATEWAY_IP, GUEST_IP, NetEventKind, NetSecurityEvent, SlirpBridge, SlirpHandle,
+};
 pub use sni::extract_tls_sni;
